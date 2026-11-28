@@ -1,0 +1,26 @@
+[Unit]
+Description=JZ Pulse (ClearLove) Go server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www
+Group=www
+WorkingDirectory=/www/wwwroot/jyzx.top
+Environment=PORT=16868
+Environment=CLEARLOVE_DATA_DIR=/www/wwwroot/jyzx.top/data
+Environment=CLEARLOVE_UPLOAD_DIR=/www/wwwroot/jyzx.top/uploads
+Environment=CLEARLOVE_TRUSTED_PROXIES=127.0.0.0/8,::1/128
+ExecStart=/www/wwwroot/jyzx.top/clearlove-linux-amd64
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+UMask=0022
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=append:/www/wwwlogs/go/jyzx.log
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target
