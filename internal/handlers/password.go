@@ -19,7 +19,7 @@ const (
 	resetTokenTTL    = 30 * time.Minute
 	resetTokenBytes  = 32
 	minPasswordBytes = 6
-	maxPasswordBytes = 1024
+	maxPasswordBytes = util.MaxPasswordBytes
 )
 
 // hashResetToken 只把重置令牌的 SHA-256 存入数据库，数据库泄露也无法直接重置密码。
@@ -48,7 +48,7 @@ func validNewPassword(password, confirm string) string {
 		return "密码至少 6 位"
 	}
 	if len(password) > maxPasswordBytes {
-		return "密码过长（最多 1024 字节）"
+		return "密码过长（最多 72 字节）"
 	}
 	if password != confirm {
 		return "两次输入的密码不一致"
@@ -58,6 +58,7 @@ func validNewPassword(password, confirm string) string {
 
 // ForgotPasswordPage 忘记密码页
 func ForgotPasswordPage(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
 	Render(w, r, "layout.html", "pg_forgot_password", map[string]any{
 		"sent":           r.URL.Query().Get("sent") == "1",
 		"smtpConfigured": strings.TrimSpace(models.GetSetting("smtp_host")) != "",
@@ -135,6 +136,7 @@ func loadPasswordReset(token string) (id, uid int64, email string, ok bool) {
 
 // ResetPasswordPage 重置密码页（校验令牌后展示表单）
 func ResetPasswordPage(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
 	id, _, _, ok := loadPasswordReset(token)
 	if !ok || id <= 0 {

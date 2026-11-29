@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "modernc.org/sqlite"
@@ -38,10 +39,17 @@ func Connect() error {
 			dsn = filepath.Join(config.Cfg.DataDir, "clearlove.db")
 		}
 		if dir := filepath.Dir(dsn); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return fmt.Errorf("创建数据库目录失败: %w", err)
 			}
 		}
+		// busy_timeout 防止外部备份/工具访问时立即报 database is locked；
+		// WAL 提升读写并发。
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn += sep + "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 	default:
 		return fmt.Errorf("不支持的数据库类型: %s", Driver)
 	}
@@ -49,12 +57,25 @@ func Connect() error {
 	if err != nil {
 		return err
 	}
-	// SQLite 写并发能力有限，限制连接数；MySQL 走默认连接池
 	if Driver == "sqlite" {
-		db.SetMaxOpenConns(1)
+		// WAL + busy_timeout 下允许少量并发连接：
+		// 单连接会让“遍历结果集时再查询”（如事件过滤、插件事务内调用宿主 API）
+		// 永久阻塞。写操作仍由 SQLite 自身串行化。
+		db.SetMaxOpenConns(4)
+		db.SetMaxIdleConns(4)
+	} else {
+		// MySQL 连接池上限与复用时间，避免高并发耗尽数据库连接。
+		db.SetMaxOpenConns(20)
+		db.SetMaxIdleConns(10)
+		db.SetConnMaxLifetime(30 * time.Minute)
 	}
 	if err := db.Ping(); err != nil {
+		db.Close()
 		return err
+	}
+	if Driver == "sqlite" && !strings.HasPrefix(dsn, "file:") && dsn != ":memory:" {
+		// 数据库含密码哈希、SMTP/AI 密钥，只允许服务账号读写。
+		_ = os.Chmod(strings.SplitN(dsn, "?", 2)[0], 0o600)
 	}
 	DB = db
 	return nil
@@ -69,6 +90,7 @@ CREATE TABLE IF NOT EXISTS users (
 	exp_like_day VARCHAR(10) DEFAULT '', exp_like_count {I} DEFAULT 0,
 	coin_tenths {I} DEFAULT 0, coin_day VARCHAR(10) DEFAULT '',
 	coin_tip_day VARCHAR(10) DEFAULT '', coin_tip_exp {I} DEFAULT 0,
+	session_version {I} DEFAULT 0,
 	created_at VARCHAR(40)
 );
 CREATE TABLE IF NOT EXISTS posts (
@@ -99,7 +121,7 @@ CREATE TABLE IF NOT EXISTS reports (
 );
 CREATE TABLE IF NOT EXISTS admins (
 	id {PK}, username VARCHAR(64) NOT NULL UNIQUE, password VARCHAR(128) NOT NULL,
-	role VARCHAR(20) DEFAULT 'custom', perms {LT}, created_at VARCHAR(40)
+	role VARCHAR(20) DEFAULT 'custom', perms {LT}, session_version {I} DEFAULT 0, created_at VARCHAR(40)
 );
 CREATE TABLE IF NOT EXISTS settings (k VARCHAR(64) PRIMARY KEY, v {LT});
 CREATE TABLE IF NOT EXISTS notices (id {PK}, title VARCHAR(128) DEFAULT '', content {LT}, created_at VARCHAR(40));
@@ -139,8 +161,13 @@ CREATE TABLE IF NOT EXISTS coin_tips (
 	coins {I} DEFAULT 0, xp_sender {I} DEFAULT 0, xp_recipient {I} DEFAULT 0, created_at VARCHAR(40)
 );
 CREATE TABLE IF NOT EXISTS events (
-	id {PK}, kind VARCHAR(16) DEFAULT '', actor_id {I} DEFAULT 0, target_id {I} DEFAULT 0,
-	post_id {I} DEFAULT 0, ref_id {I} DEFAULT 0, created_at VARCHAR(40)
+	id {PK}, type VARCHAR(16) DEFAULT '', post_id {I} DEFAULT 0,
+	actor_id {I} DEFAULT 0, actor VARCHAR(64) DEFAULT '', to_user_id {I} DEFAULT 0,
+	ref_id {I} DEFAULT 0, excerpt {LT}, created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS password_resets (
+	id {PK}, user_id {I} DEFAULT 0, email VARCHAR(128) DEFAULT '',
+	token_hash VARCHAR(64) NOT NULL, expires VARCHAR(40), used {I} DEFAULT 0, created_at VARCHAR(40)
 );
 `
 
@@ -174,17 +201,20 @@ func Migrate() error {
 	}
 	_, _ = DB.Exec(alter)
 	_, _ = DB.Exec("ALTER TABLE posts ADD COLUMN badges VARCHAR(255) DEFAULT ''")
-	// 兼容旧库：apikeys.key 是 MySQL 保留字，统一改名为 api_key（列不存在/已改名时报错，忽略即可）
+	// 兼容旧库：apikeys.key 是 MySQL 保留字，统一改名为 api_key（列不存在/已改名时报错，忽略即可）。
+	// MySQL 5.7 不支持 RENAME COLUMN，使用兼容性更好的 CHANGE COLUMN。
 	rename := `ALTER TABLE apikeys RENAME COLUMN "key" TO "api_key"`
 	if Driver == "mysql" {
-		rename = "ALTER TABLE apikeys RENAME COLUMN `key` TO `api_key`"
+		rename = "ALTER TABLE apikeys CHANGE COLUMN `key` api_key VARCHAR(64) NOT NULL"
 	}
 	_, _ = DB.Exec(rename)
 
 	// AI 审核 v2：评论可见性/已审标记、帖子已审标记、日志目标类型（列已存在时报错，忽略即可）
 	aiType := "INTEGER"
+	aiText := "TEXT"
 	if Driver == "mysql" {
 		aiType = "INT"
+		aiText = "MEDIUMTEXT"
 	}
 	for _, stmt := range []string{
 		"ALTER TABLE comments ADD COLUMN status " + aiType + " DEFAULT 1",
@@ -204,6 +234,13 @@ func Migrate() error {
 		"ALTER TABLE users ADD COLUMN coin_day VARCHAR(10) DEFAULT ''",
 		"ALTER TABLE users ADD COLUMN coin_tip_day VARCHAR(10) DEFAULT ''",
 		"ALTER TABLE users ADD COLUMN coin_tip_exp " + aiType + " DEFAULT 0",
+		"ALTER TABLE users ADD COLUMN session_version " + aiType + " DEFAULT 0",
+		"ALTER TABLE admins ADD COLUMN session_version " + aiType + " DEFAULT 0",
+		// 旧版 events 表只有 kind/target_id；新版通知接口使用下列列。
+		"ALTER TABLE events ADD COLUMN type VARCHAR(16) DEFAULT ''",
+		"ALTER TABLE events ADD COLUMN actor VARCHAR(64) DEFAULT ''",
+		"ALTER TABLE events ADD COLUMN to_user_id " + aiType + " DEFAULT 0",
+		"ALTER TABLE events ADD COLUMN excerpt " + aiText,
 	} {
 		_, _ = DB.Exec(stmt)
 	}
@@ -211,11 +248,20 @@ func Migrate() error {
 	// 兼容旧库：likes 去重后再建唯一索引，防止并发点赞产生重复行
 	_, _ = DB.Exec(`DELETE FROM likes WHERE id NOT IN (
 		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM likes GROUP BY post_id, fingerprint) t)`)
+	// 封禁与投币同样先去重，再建立唯一索引（并发下防止重复插入）。
+	_, _ = DB.Exec(`DELETE FROM bans WHERE id NOT IN (
+		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM bans GROUP BY btype, bvalue) t)`)
+	_, _ = DB.Exec(`DELETE FROM coin_tips WHERE id NOT IN (
+		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM coin_tips GROUP BY from_user_id, to_user_id) t)`)
+	_, _ = DB.Exec(`DELETE FROM food_ratings WHERE id NOT IN (
+		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM food_ratings GROUP BY place_id, user_id) t)`)
 
 	// 常用索引（忽略已存在错误）
 	indexes := []string{
 		"CREATE INDEX idx_posts_created ON posts (created_at)",
 		"CREATE INDEX idx_posts_topic ON posts (topic_id)",
+		"CREATE INDEX idx_posts_user ON posts (user_id)",
+		"CREATE INDEX idx_comments_status ON comments (status)",
 		"CREATE INDEX idx_media_post ON medias (post_id)",
 		"CREATE INDEX idx_comments_post ON comments (post_id)",
 		"CREATE INDEX idx_likes_post ON likes (post_id)",
@@ -229,6 +275,13 @@ func Migrate() error {
 		"CREATE INDEX idx_coin_tips_from_to ON coin_tips (from_user_id, to_user_id, created_at)",
 		"CREATE INDEX idx_events_target ON events (target_id, id)",
 		"CREATE INDEX idx_events_actor ON events (actor_id, id)",
+		"CREATE INDEX idx_events_to ON events (to_user_id, id)",
+		"CREATE INDEX idx_events_type ON events (type, id)",
+		"CREATE UNIQUE INDEX idx_pwreset_token ON password_resets (token_hash)",
+		"CREATE INDEX idx_pwreset_user ON password_resets (user_id)",
+		"CREATE INDEX idx_plugin_logs_slug ON plugin_logs (plugin_slug)",
+		"CREATE UNIQUE INDEX idx_bans_uniq ON bans (btype, bvalue)",
+		"CREATE UNIQUE INDEX idx_coin_tips_from_to ON coin_tips (from_user_id, to_user_id)",
 	}
 	for _, ix := range indexes {
 		_, _ = DB.Exec(ix)

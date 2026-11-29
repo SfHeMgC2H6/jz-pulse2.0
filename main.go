@@ -3,13 +3,19 @@
 package main
 
 import (
+	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
 
 	"clearlove/internal/ai"
 	"clearlove/internal/config"
@@ -40,6 +46,10 @@ func main() {
 	}
 
 	if config.Cfg.Installed {
+		// 已安装但签名密钥为空（配置损坏/手工编辑）时，会话可被任意伪造，必须拒绝启动。
+		if len(config.Cfg.Secret) < 32 {
+			log.Fatal("配置中的会话密钥缺失或过短，请恢复 config.json 中的 secret（至少 32 字符）")
+		}
 		if err := database.Connect(); err != nil {
 			log.Fatalf("数据库连接失败: %v", err)
 		}
@@ -77,9 +87,49 @@ func main() {
 	} else {
 		log.Printf("检测到未安装，请访问 http://localhost%s/install 完成安装向导", addr)
 	}
-	if err := http.ListenAndServe(addr, middleware.Use(buildMux())); err != nil {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           middleware.Use(buildMux()),
+		ReadHeaderTimeout: 10 * time.Second, // 防 Slowloris
+		ReadTimeout:       10 * time.Minute, // 兼容大视频上传
+		WriteTimeout:      10 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    1 << 20,
+	}
+	// 优雅退出：收到 SIGINT/SIGTERM 后停止接收新请求并等待进行中的请求完成。
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-stop
+		log.Print("正在关闭服务…")
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("HTTP 服务启动失败: %v", err)
 	}
+}
+
+// safeUploads 包装上传目录文件服务：禁止目录列表与隐藏文件，
+// 避免 /uploads/ 暴露全部上传文件名。
+func safeUploads(root string) http.Handler {
+	fsrv := http.FileServer(http.Dir(root))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/") || strings.HasPrefix(pathBase(r.URL.Path), ".") {
+			http.NotFound(w, r)
+			return
+		}
+		fsrv.ServeHTTP(w, r)
+	})
+}
+
+func pathBase(p string) string {
+	p = strings.TrimSuffix(p, "/")
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }
 
 // runMigrate 执行旧版（PHP 1.x）数据迁移，迁移前需先完成新版安装
@@ -153,7 +203,7 @@ func ensureDirs() error {
 		filepath.Join(config.Cfg.DataDir, "plugins"),
 	}
 	for _, d := range dirs {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
 		probe := filepath.Join(d, ".write_test")
@@ -174,7 +224,7 @@ func buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /favicon.svg", handlers.Favicon)
 	mux.HandleFunc("GET /favicon.ico", handlers.FaviconICO)
 	mux.HandleFunc("GET /theme.css", handlers.ThemeCSS)
-	mux.Handle("GET /uploads/", http.StripPrefix("/uploads/", http.FileServer(http.Dir(config.Cfg.UploadDir))))
+	mux.Handle("GET /uploads/", http.StripPrefix("/uploads/", safeUploads(config.Cfg.UploadDir)))
 	mux.HandleFunc("GET /download/jz-pulse.apk", handlers.AppDownload)
 
 	// 安装向导
@@ -194,6 +244,11 @@ func buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /register", handlers.RegisterPage)
 	mux.HandleFunc("POST /register", handlers.RegisterSubmit)
 	mux.HandleFunc("POST /api/register-code", handlers.RegisterCode)
+	mux.HandleFunc("GET /forgot-password", handlers.ForgotPasswordPage)
+	mux.HandleFunc("POST /forgot-password", handlers.ForgotPasswordSubmit)
+	mux.HandleFunc("GET /reset-password", handlers.ResetPasswordPage)
+	mux.HandleFunc("POST /reset-password", handlers.ResetPasswordSubmit)
+	mux.HandleFunc("POST /profile/password", handlers.ProfilePasswordSave)
 	mux.HandleFunc("GET /logout", handlers.Logout)
 	mux.HandleFunc("GET /u/{id}", handlers.Profile)
 	mux.HandleFunc("GET /about", handlers.About)
@@ -235,6 +290,8 @@ func buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /admin/login", handlers.AdminLoginPage)
 	mux.HandleFunc("POST /admin/login", handlers.AdminLoginSubmit)
 	mux.HandleFunc("GET /admin/logout", handlers.AdminLogout)
+	mux.HandleFunc("GET /admin/password", handlers.AdminPasswordPage)
+	mux.HandleFunc("POST /admin/password", handlers.AdminPasswordSave)
 	mux.HandleFunc("GET /admin", handlers.AdminDashboard)
 	mux.HandleFunc("GET /admin/posts", handlers.AdminPosts)
 	mux.HandleFunc("POST /admin/posts/delete", handlers.AdminPostDelete)

@@ -9,43 +9,77 @@ import (
 	"net"
 	"net/smtp"
 	"strings"
+	"time"
 )
+
+const smtpTimeout = 20 * time.Second
+
+// dialSMTP 建立带超时的 SMTP 连接：465 直连 TLS，其余端口按需 STARTTLS。
+func dialSMTP(host, port string) (*smtp.Client, error) {
+	addr := net.JoinHostPort(host, port)
+	dialer := &net.Dialer{Timeout: smtpTimeout}
+	if port == "465" {
+		conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: host})
+		if err != nil {
+			return nil, fmt.Errorf("SSL 连接失败: %w", err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
+		return smtp.NewClient(conn, host)
+	}
+	conn, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("SMTP 连接失败: %w", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
+	c, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if ok, _ := c.Extension("STARTTLS"); ok {
+		if err := c.StartTLS(&tls.Config{ServerName: host}); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("STARTTLS 失败: %w", err)
+		}
+	}
+	return c, nil
+}
+
+// sendWithClient 使用已建立连接发送一封邮件；调用方负责关闭连接。
+func sendWithClient(c *smtp.Client, auth smtp.Auth, from string, to []string, msg []byte) error {
+	if auth != nil {
+		if err := c.Auth(auth); err != nil {
+			return fmt.Errorf("SMTP 认证失败: %w", err)
+		}
+	}
+	if err := c.Mail(from); err != nil {
+		return err
+	}
+	for _, rcpt := range to {
+		if err := c.Rcpt(rcpt); err != nil {
+			return err
+		}
+	}
+	w, err := c.Data()
+	if err != nil {
+		return err
+	}
+	if _, err = w.Write(msg); err != nil {
+		return err
+	}
+	return w.Close()
+}
 
 // Send 发送纯文本邮件。host/port/user/pass/from 来自后台 SMTP 设置
 func Send(host string, port string, user, pass, from, to, subject, body string) error {
-	addr := net.JoinHostPort(host, port)
 	auth := smtp.PlainAuth("", user, pass, host)
 	msg := buildMessage(from, to, subject, body)
-
-	if port == "465" {
-		conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: host})
-		if err != nil {
-			return fmt.Errorf("SSL 连接失败: %w", err)
-		}
-		c, err := smtp.NewClient(conn, host)
-		if err != nil {
-			return err
-		}
-		defer c.Close()
-		if err = c.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP 认证失败: %w", err)
-		}
-		if err = c.Mail(from); err != nil {
-			return err
-		}
-		if err = c.Rcpt(to); err != nil {
-			return err
-		}
-		w, err := c.Data()
-		if err != nil {
-			return err
-		}
-		if _, err = w.Write(msg); err != nil {
-			return err
-		}
-		return w.Close()
+	c, err := dialSMTP(host, port)
+	if err != nil {
+		return err
 	}
-	return smtp.SendMail(addr, auth, from, []string{to}, msg)
+	defer c.Close()
+	return sendWithClient(c, auth, from, []string{to}, msg)
 }
 
 // buildMessage 构造含 UTF-8 Base64 主题的邮件正文
@@ -78,53 +112,44 @@ func SendMany(host string, port string, user, pass, from string, to []string, su
 	if len(recipients) == 0 {
 		return nil
 	}
-	addr := net.JoinHostPort(host, port)
 	auth := smtp.PlainAuth("", user, pass, host)
 	msg := buildBulkMessage(from, subject, body)
-
-	if port == "465" {
-		conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: host})
-		if err != nil {
-			return fmt.Errorf("SSL 连接失败: %w", err)
-		}
-		c, err := smtp.NewClient(conn, host)
-		if err != nil {
-			return err
-		}
-		defer c.Close()
-		if err = c.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP 认证失败: %w", err)
-		}
-		if err = c.Mail(from); err != nil {
-			return err
-		}
-		accepted := 0
-		var firstErr error
-		for _, rcpt := range recipients {
-			if err = c.Rcpt(rcpt); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			accepted++
-		}
-		if accepted == 0 {
-			if firstErr != nil {
-				return firstErr
-			}
-			return fmt.Errorf("没有可用的收件人")
-		}
-		w, err := c.Data()
-		if err != nil {
-			return err
-		}
-		if _, err = w.Write(msg); err != nil {
-			return err
-		}
-		return w.Close()
+	c, err := dialSMTP(host, port)
+	if err != nil {
+		return err
 	}
-	return smtp.SendMail(addr, auth, from, recipients, msg)
+	defer c.Close()
+	if err = c.Auth(auth); err != nil {
+		return fmt.Errorf("SMTP 认证失败: %w", err)
+	}
+	if err = c.Mail(from); err != nil {
+		return err
+	}
+	accepted := 0
+	var firstErr error
+	for _, rcpt := range recipients {
+		if err = c.Rcpt(rcpt); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		accepted++
+	}
+	if accepted == 0 {
+		if firstErr != nil {
+			return firstErr
+		}
+		return fmt.Errorf("没有可用的收件人")
+	}
+	w, err := c.Data()
+	if err != nil {
+		return err
+	}
+	if _, err = w.Write(msg); err != nil {
+		return err
+	}
+	return w.Close()
 }
 
 // buildBulkMessage 群发邮件头：To 使用发件地址，收件人全部走 SMTP 信封隐藏。

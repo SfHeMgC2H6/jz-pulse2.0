@@ -148,6 +148,18 @@ func startMigrateJob(dbFile, uploadsDir string, dryRun bool) bool {
 	migJob.mu.Unlock()
 
 	go func() {
+		// 迁移解析的是不可信上传文件，任何 panic 都不能带崩整个站点进程。
+		defer func() {
+			if r := recover(); r != nil {
+				util.Log("error", "迁移任务异常: %v", r)
+				migJob.mu.Lock()
+				migJob.running = false
+				migJob.done = true
+				migJob.err = "迁移任务内部错误，请检查文件格式后重试"
+				migJob.mu.Unlock()
+				_ = os.Remove(dbFile)
+			}
+		}()
 		st, err := migrate.Run(dbFile, uploadsDir, dryRun)
 		migJob.mu.Lock()
 		migJob.running = false

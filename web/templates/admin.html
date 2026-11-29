@@ -13,6 +13,22 @@
 </div>
 {{end}}
 
+{{/* ============ 管理员修改密码 ============ */}}
+{{define "pg_admin_password"}}
+<div class="auth card">
+  <h2>修改管理员密码</h2>
+  {{if .ok}}<p class="muted">密码已更新，其它设备上的后台会话已失效。</p>{{end}}
+  {{with .err}}<p class="form-err">{{.}}</p>{{end}}
+  <form method="post" action="/admin/password">
+    <input type="hidden" name="_csrf" value="{{.csrf}}">
+    <label>当前密码<input type="password" name="current_password" required autocomplete="current-password"></label>
+    <label>新密码<input type="password" name="password" required minlength="6" maxlength="72" autocomplete="new-password"></label>
+    <label>确认新密码<input type="password" name="confirm" required minlength="6" maxlength="72" autocomplete="new-password"></label>
+    <button class="btn btn-primary btn-block" type="submit">保存新密码</button>
+  </form>
+</div>
+{{end}}
+
 {{/* ============ 仪表盘 ============ */}}
 {{define "pg_dashboard"}}
 <h1 class="page-title">仪表盘</h1>
@@ -132,8 +148,9 @@
     </div>
     <div class="grid2">
       <label>账号<input type="text" name="smtp_user" value="{{.s.smtp_user}}"></label>
-      <label>密码/授权码<input type="password" name="smtp_pass" value="{{.s.smtp_pass}}"></label>
+      <label>密码/授权码<input type="password" name="smtp_pass" value="" placeholder="{{if .s.smtp_pass}}已设置，留空保持不变{{else}}未设置{{end}}" autocomplete="new-password"></label>
     </div>
+    <label class="check-row"><input type="checkbox" name="smtp_pass_clear" value="1"> 清除已保存的 SMTP 密码（关闭邮件功能时勾选）</label>
     <label>发件人地址<input type="text" name="smtp_from" value="{{.s.smtp_from}}" placeholder="与你邮箱一致"></label>
     <label class="check-row"><input type="checkbox" name="new_post_mail" value="1" {{if eq .s.new_post_mail "1"}}checked{{end}}> 新帖发布后邮件提醒所有注册用户（含作者本人）</label>
     <p class="muted">需要完整配置 SMTP。邮件在后台异步群发，自动跳过迁移占位邮箱，密送分批限速发送，不会阻塞发帖，也不会暴露收件人邮箱。</p>
@@ -148,7 +165,8 @@
       <label>模型名<input type="text" name="ai_model" value="{{.s.ai_model}}" placeholder="deepseek-flash"></label>
     </div>
     <p class="muted">只填 Base URL（例如 https://api.deepseek.com），不要带 /v4 或 /chat/completions。保存启用中的 AI 配置时，系统会先做一次最小请求校验地址、Key 和模型。</p>
-    <label>API Key<input type="password" name="ai_key" value="{{.s.ai_key}}"></label>
+    <label>API Key<input type="password" name="ai_key" value="" placeholder="{{if .s.ai_key}}已设置，留空保持不变{{else}}未设置{{end}}" autocomplete="new-password"></label>
+    <label class="check-row"><input type="checkbox" name="ai_key_clear" value="1"> 清除已保存的 AI API Key（停用 AI 时勾选）</label>
     <label class="check-row"><input type="checkbox" name="ai_autopatrol" value="1" {{if eq .s.ai_autopatrol "1"}}checked{{end}}> 开启 AI 智能体自动巡查（每10分钟一次，对未审过的帖子和评论执行保留/隐藏/删除并留痕）</label>
     <label class="check-row"><input type="checkbox" name="ai_precheck" value="1" {{if eq .s.ai_precheck "1"}}checked{{end}}> 发帖与评论自动审核（违规阻止发布并提示用户修改）</label>
     <label class="check-row"><input type="checkbox" name="ai_vision" value="1" {{if eq .s.ai_vision "1"}}checked{{end}}> 启用图片审核（需多模态模型，如 gpt-4o / qwen-vl；发帖与巡查时自动识别图片违规内容）</label>

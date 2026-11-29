@@ -11,7 +11,7 @@
     "entry": "main.js",
     "timeout_ms": 28000
   },
-  "permissions": ["settings.read", "net", "net.local", "cache"],
+  "permissions": ["settings.read", "settings.secret", "net", "net.local", "cache"],
   "config": [
     {
       "key": "prompt",
@@ -53,7 +53,7 @@
       "label": "仅登录用户可用",
       "type": "switch",
       "default": "0",
-      "help": "开启后未登录访客不会看到美化按钮"
+      "help": "开启后未登录访客不会看到美化按钮（匿名仍受每 IP 限流约束）"
     }
   ],
   "hooks": [

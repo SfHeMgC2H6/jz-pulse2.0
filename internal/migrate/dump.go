@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 )
@@ -27,6 +28,8 @@ func (s *dumpSource) Rows(table string, _ ...string) ([]Row, error) {
 
 // parseDump 解析 MySQL 导出文件
 func parseDump(data []byte) (Source, error) {
+	// Windows/宝塔导出的 .sql 常带 UTF-8 BOM，先剥离再识别语句。
+	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	s := &dumpSource{tables: map[string][]string{}, rows: map[string][]Row{}}
 	stmts := splitSQL(string(data))
 	for _, stmt := range stmts {

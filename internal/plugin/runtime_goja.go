@@ -282,7 +282,7 @@ func pluginConfigValue(p *Plugin, key string) string {
 	if key == "" {
 		return ""
 	}
-	if v := models.GetSetting(configKey(p.Name, key)); v != "" {
+	if v, ok := models.GetSettingOK(configKey(p.Name, key)); ok {
 		return v
 	}
 	for _, f := range p.Config {

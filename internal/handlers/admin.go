@@ -32,6 +32,7 @@ import (
 
 // AdminLoginPage 后台登录页
 func AdminLoginPage(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
 	if CurrentAdmin(r) != nil {
 		http.Redirect(w, r, "/admin", http.StatusFound)
 		return
@@ -41,33 +42,35 @@ func AdminLoginPage(w http.ResponseWriter, r *http.Request) {
 
 // AdminLoginSubmit 管理员登录（12 小时会话）
 func AdminLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
 	ip := util.ClientIP(r)
+	username := strings.TrimSpace(r.FormValue("username"))
 	// 与发帖守卫共用失败锁定：同一 IP 连续失败 5 次锁 10 分钟，防止后台账号被在线爆破
-	if adminTryBlocked("login:" + ip) {
+	if adminTryBlocked("login:"+ip) || !util.RateAllow("adminlogin:"+ip, 20, 10*time.Minute) ||
+		!util.RateAllow("adminlogin-user:"+strings.ToLower(username), 10, 10*time.Minute) {
 		Render(w, r, "admin_layout.html", "pg_admin_login", map[string]any{"err": "失败次数过多，请 10 分钟后再试"})
 		return
 	}
-	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
 	var id int64
 	var hash string
-	err := database.DB.QueryRow("SELECT id,password FROM admins WHERE username=?", username).Scan(&id, &hash)
+	var ver int64
+	err := database.DB.QueryRow("SELECT id,password,IFNULL(session_version,0) FROM admins WHERE username=?", username).
+		Scan(&id, &hash, &ver)
 	if err != nil || !util.CheckPassword(hash, password) {
 		adminTryFail("login:" + ip)
 		Render(w, r, "admin_layout.html", "pg_admin_login", map[string]any{"err": "用户名或密码错误"})
 		return
 	}
 	adminTryReset("login:" + ip)
-	http.SetCookie(w, &http.Cookie{
-		Name: "clv_admin", Value: util.SignSession(id, 12*time.Hour), Path: "/",
-		MaxAge: 12 * 3600, HttpOnly: true, SameSite: http.SameSiteLaxMode,
-	})
+	setSessionCookie(w, r, "clv_admin", id, util.SessionRoleAdmin, ver, 12*time.Hour)
+	rotateCSRFCookie(w, r)
 	http.Redirect(w, r, "/admin", http.StatusSeeOther)
 }
 
 // AdminLogout 管理员登出
 func AdminLogout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{Name: "clv_admin", Value: "", Path: "/", MaxAge: -1})
+	clearSessionCookie(w, r, "clv_admin")
 	http.Redirect(w, r, "/admin/login", http.StatusSeeOther)
 }
 
@@ -79,8 +82,11 @@ func AdminDashboard(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
-	today := time.Now().UTC().Format("2006-01-02")
-	week := time.Now().UTC().AddDate(0, 0, -7).Format(time.RFC3339)
+	// “今日/近7天”按服务器本地时区计算，再转成库内统一的 UTC RFC3339。
+	nowLocal := time.Now()
+	startToday := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, nowLocal.Location())
+	today := startToday.UTC().Format(time.RFC3339)
+	week := startToday.AddDate(0, 0, -6).UTC().Format(time.RFC3339)
 	// 近 7 天活跃：按 (user_id, ip) 组合去重（UNION 语法两种数据库通用）
 	active := models.QueryInt(`
 		SELECT COUNT(1) FROM (
@@ -91,7 +97,7 @@ func AdminDashboard(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"users":    models.QueryInt("SELECT COUNT(1) FROM users"),
 		"posts":    models.QueryInt("SELECT COUNT(1) FROM posts"),
-		"today":    models.QueryInt("SELECT COUNT(1) FROM posts WHERE created_at >= ?", today+"T00:00:00Z"),
+		"today":    models.QueryInt("SELECT COUNT(1) FROM posts WHERE created_at >= ?", today),
 		"active7":  active,
 		"comments": models.QueryInt("SELECT COUNT(1) FROM comments"),
 		"reports":  models.QueryInt("SELECT COUNT(1) FROM reports WHERE status=0"),
@@ -149,7 +155,10 @@ func AdminPosts(w http.ResponseWriter, r *http.Request) {
 			&it.LikeCount, &it.CommentCount, &it.CreatedAt, &it.Topic)
 		posts = append(posts, it)
 	}
-	pages := int(total)/size + 1
+	pages := int((total + int64(size) - 1) / int64(size))
+	if pages < 1 {
+		pages = 1
+	}
 	Render(w, r, "admin_layout.html", "pg_admin_posts", map[string]any{
 		"posts": posts, "page": page, "pages": pages, "total": total,
 	})
@@ -160,7 +169,12 @@ func AdminPostDelete(w http.ResponseWriter, r *http.Request) {
 	if a := requireAdmin(w, r, models.PermPosts); a == nil {
 		return
 	}
-	deletePostCascade(formInt64(r, "id"))
+	id := formInt64(r, "id")
+	if id <= 0 || loadPost(id) == nil {
+		http.Error(w, "帖子不存在", http.StatusNotFound)
+		return
+	}
+	deletePostCascade(id)
 	if isAJAX(r) {
 		okJSON(w, nil)
 		return
@@ -174,6 +188,10 @@ func AdminPostBan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := formInt64(r, "id")
+	if id <= 0 {
+		http.Error(w, "帖子 ID 无效", http.StatusBadRequest)
+		return
+	}
 	kind := r.FormValue("btype") // ip | fingerprint | both
 	var ip, fp string
 	_ = database.DB.QueryRow("SELECT ip, IFNULL(fingerprint,'') FROM posts WHERE id=?", id).Scan(&ip, &fp)
@@ -231,20 +249,53 @@ func AdminSettingsSave(w http.ResponseWriter, r *http.Request) {
 		"smtp_pass", "smtp_from", "ai_base", "ai_key", "ai_model", "update_url", "donate_img", "cloud_api", "admin_nicknames"}
 	vals := map[string]string{}
 	for _, k := range textKeys {
-		// ai_key 允许清空（清空后 AI 即不可用，需重新填写）
-		if v := r.FormValue(k); v != "" || k == "theme_bg" || k == "site_url" || k == "smtp_pass" || k == "ai_key" {
-			vals[k] = strings.TrimSpace(v)
+		// 以“表单是否包含该字段”为准，允许管理员清空输入框来关闭 SMTP/AI/更新源。
+		if !r.Form.Has(k) {
+			continue
 		}
+		v := r.FormValue(k)
+		if k == "smtp_pass" || k == "ai_key" {
+			// 密钥输入框留空表示保持原值；需要清除时勾选对应复选框。
+			if v == "" && r.FormValue(k+"_clear") != "1" {
+				continue
+			}
+		} else {
+			v = strings.TrimSpace(v)
+		}
+		vals[k] = v
 	}
-	// 应用型插件可校验/改写即将写入的设置（filter.settings.save）
+	// 密钥字段默认“留空保持原值”，需要清除时勾选对应复选框。
+	if r.FormValue("smtp_pass_clear") == "1" {
+		vals["smtp_pass"] = ""
+	}
+	if r.FormValue("ai_key_clear") == "1" {
+		vals["ai_key"] = ""
+	}
+	// 只有声明 settings.write 权限的插件才能参与改写设置，防止仅 settings.read 的插件篡改站点配置。
 	if plugin.HasApps() {
-		if out := plugin.ApplyFilterValue("filter.settings.save", vals, nil); out != nil {
+		if out := plugin.ApplyFilterValueForPerm("filter.settings.save", vals, nil, "settings.write"); out != nil {
 			if m, ok := out.(map[string]any); ok {
 				vals = map[string]string{}
 				for k, v := range m {
 					vals[k] = strOfAny(v)
 				}
 			}
+		}
+	}
+	// 插件改写后仍只允许保存后台已知字段，避免插件注入任意 settings。
+	allowed := map[string]bool{}
+	for _, k := range textKeys {
+		allowed[k] = true
+	}
+	for k := range vals {
+		if !allowed[k] {
+			delete(vals, k)
+		}
+	}
+	// 站外请求地址必须是 HTTPS，防止被配置成内网地址后触发 SSRF。
+	for _, k := range []string{"update_url", "cloud_api"} {
+		if v := strings.TrimSpace(vals[k]); v != "" && util.SecureRemoteURL(v) != nil {
+			delete(vals, k)
 		}
 	}
 	// 保存 AI 配置前做一次真实连通性测试，避免把 /v4 之类的错误地址写进库。
@@ -296,14 +347,45 @@ func AdminSettingsSave(w http.ResponseWriter, r *http.Request) {
 		failMode = "open"
 	}
 	_ = models.SetSetting("ai_precheck_fail", failMode)
-	if v := r.FormValue("theme"); v != "" {
+	if v := strings.TrimSpace(r.FormValue("theme")); v != "" {
+		v = filepath.Base(v)
+		if v == "" || v == "." || v == ".." || strings.HasPrefix(v, ".") {
+			v = "default"
+		}
+		if v != "default" {
+			if st, err := os.Stat(filepath.Join(config.Cfg.DataDir, "themes", v)); err != nil || !st.IsDir() {
+				v = "default"
+			}
+		}
 		_ = models.SetSetting("theme", v)
+	}
+	// 背景地址只接受本站上传路径或 HTTPS 外链，防止写入 CSS/HTML 注入内容。
+	if v, ok := vals["theme_bg"]; ok {
+		if v != "" && !safeBackgroundURL(v) {
+			_ = models.SetSetting("theme_bg", "")
+		}
 	}
 	if isAJAX(r) {
 		okJSON(w, nil)
 		return
 	}
 	http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
+}
+
+// safeBackgroundURL 校验背景图地址：仅允许本站上传目录或 HTTPS 外链，
+// 并拒绝会截断 CSS url()/HTML 属性的字符。
+func safeBackgroundURL(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return true
+	}
+	if strings.ContainsAny(v, "'\"\\()<>\r\n\t ") {
+		return false
+	}
+	if strings.HasPrefix(v, "/uploads/") {
+		return !strings.Contains(v, "..")
+	}
+	return util.SecureRemoteURL(v) == nil
 }
 
 // ---------- 主题 ----------
@@ -392,63 +474,181 @@ func AdminThemeUpload(w http.ResponseWriter, r *http.Request) {
 	if a := requireAdmin(w, r, models.PermSetting); a == nil {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 55<<20)
 	f, _, err := r.FormFile("file")
 	if err != nil {
-		http.Error(w, "请选择主题压缩包", http.StatusBadRequest)
+		http.Error(w, "请选择主题压缩包（最大 50MB）", http.StatusBadRequest)
 		return
 	}
 	defer f.Close()
-	data, _ := io.ReadAll(io.LimitReader(f, 50<<20))
+	data, err := io.ReadAll(io.LimitReader(f, 50<<20))
+	if err != nil || len(data) == 0 {
+		http.Error(w, "读取主题压缩包失败", http.StatusBadRequest)
+		return
+	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		http.Error(w, "无效的 zip 包", http.StatusBadRequest)
 		return
 	}
-	// 读取 theme.json 中的 name 作为目录名
-	name := ""
+	// 定位最浅层的 theme.json（支持根目录或单层目录压缩）
+	themeJSON := ""
+	manifestPath := ""
 	for _, zf := range zr.File {
-		if filepath.Base(zf.Name) == "theme.json" {
-			rc, _ := zf.Open()
-			b, _ := io.ReadAll(io.LimitReader(rc, 1<<20))
-			rc.Close()
-			var tj struct {
-				Name string `json:"name"`
-			}
-			if json.Unmarshal(b, &tj) == nil {
-				name = tj.Name
-			}
-			break
-		}
-	}
-	if name == "" {
-		http.Error(w, "theme.json 缺失或缺少 name 字段", http.StatusBadRequest)
-		return
-	}
-	dir := filepath.Join(config.Cfg.DataDir, "themes", filepath.Base(name))
-	_ = os.MkdirAll(dir, 0o755)
-	for _, zf := range zr.File {
-		clean := filepath.Clean(zf.Name)
-		if strings.HasPrefix(clean, "..") {
+		if zf.FileInfo().IsDir() {
 			continue
 		}
-		dst := filepath.Join(dir, clean)
+		clean := strings.ReplaceAll(zf.Name, "\\", "/")
+		clean = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(clean)), "./")
+		if clean == "" || strings.HasPrefix(clean, "..") || strings.HasPrefix(clean, "/") {
+			continue
+		}
+		if zipBase(clean) == "theme.json" && (manifestPath == "" || strings.Count(clean, "/") < strings.Count(manifestPath, "/")) {
+			rc, err := zf.Open()
+			if err != nil {
+				continue
+			}
+			b, _ := io.ReadAll(io.LimitReader(rc, 1<<20))
+			rc.Close()
+			themeJSON = string(b)
+			manifestPath = clean
+		}
+	}
+	if themeJSON == "" {
+		http.Error(w, "theme.json 缺失", http.StatusBadRequest)
+		return
+	}
+	var tj struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal([]byte(themeJSON), &tj) != nil {
+		http.Error(w, "theme.json 解析失败", http.StatusBadRequest)
+		return
+	}
+	name, ok := util.SafePathSegment(tj.Name)
+	if !ok {
+		http.Error(w, "主题名称不合法（不能包含路径分隔符或 . / ..）", http.StatusBadRequest)
+		return
+	}
+	themesDir := filepath.Join(config.Cfg.DataDir, "themes")
+	if err := os.MkdirAll(themesDir, 0o700); err != nil {
+		http.Error(w, "创建主题目录失败", http.StatusInternalServerError)
+		return
+	}
+	staging, err := os.MkdirTemp(themesDir, ".theme-")
+	if err != nil {
+		http.Error(w, "创建临时目录失败", http.StatusInternalServerError)
+		return
+	}
+	moved := false
+	defer func() {
+		if !moved {
+			_ = os.RemoveAll(staging)
+		}
+	}()
+	rootPrefix := zipDir(manifestPath)
+	files, total, actualTotal := 0, int64(0), int64(0)
+	for _, zf := range zr.File {
+		clean := strings.ReplaceAll(zf.Name, "\\", "/")
+		clean = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(clean)), "./")
+		if clean == "" || clean == "." || strings.HasPrefix(clean, "..") || strings.HasPrefix(clean, "/") {
+			continue
+		}
+		if rootPrefix != "" {
+			if clean == rootPrefix {
+				continue
+			}
+			if !strings.HasPrefix(clean, rootPrefix+"/") {
+				continue
+			}
+			clean = strings.TrimPrefix(clean, rootPrefix+"/")
+		}
+		if clean == "" || zf.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		dst := filepath.Join(staging, filepath.FromSlash(clean))
+		rel, err := filepath.Rel(staging, dst)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
 		if zf.FileInfo().IsDir() {
 			_ = os.MkdirAll(dst, 0o755)
 			continue
 		}
-		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+		files++
+		if files > 2000 {
+			http.Error(w, "主题文件数量过多", http.StatusBadRequest)
+			return
+		}
+		total += int64(zf.UncompressedSize64)
+		if total > 50<<20 {
+			http.Error(w, "主题解压后总大小超过 50MB", http.StatusBadRequest)
+			return
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			http.Error(w, "写入主题失败", http.StatusInternalServerError)
+			return
+		}
 		rc, err := zf.Open()
 		if err != nil {
 			continue
 		}
-		out, err := os.Create(dst)
-		if err == nil {
-			_, _ = io.Copy(out, io.LimitReader(rc, 50<<20))
-			out.Close()
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			rc.Close()
+			http.Error(w, "写入主题失败", http.StatusInternalServerError)
+			return
 		}
+		written, _ := io.Copy(out, io.LimitReader(rc, 10<<20))
+		out.Close()
 		rc.Close()
+		actualTotal += written
+		if actualTotal > 50<<20 {
+			http.Error(w, "主题解压后总大小超过 50MB", http.StatusBadRequest)
+			return
+		}
+	}
+	if files == 0 {
+		http.Error(w, "主题压缩包为空", http.StatusBadRequest)
+		return
+	}
+	// 原子替换旧主题
+	target := filepath.Join(themesDir, name)
+	backup := ""
+	if _, err := os.Stat(target); err == nil {
+		backup = target + ".old-" + util.RandomHex(4)
+		if err := os.Rename(target, backup); err != nil {
+			http.Error(w, "替换旧主题失败", http.StatusInternalServerError)
+			return
+		}
+	}
+	if err := os.Rename(staging, target); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, target)
+		}
+		http.Error(w, "安装主题失败", http.StatusInternalServerError)
+		return
+	}
+	moved = true
+	if backup != "" {
+		_ = os.RemoveAll(backup)
 	}
 	http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
+}
+
+// zipBase / zipDir 处理已规范化为 / 分隔的压缩包内路径。
+func zipBase(name string) string {
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		return name[i+1:]
+	}
+	return name
+}
+
+func zipDir(name string) string {
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		return name[:i]
+	}
+	return ""
 }
 
 // AdminThemeSwitch 切换主题
@@ -483,21 +683,26 @@ func AdminThemeDelete(w http.ResponseWriter, r *http.Request) {
 // ThemeCSS 动态输出当前主题 CSS（变量 + 样式文件）
 func ThemeCSS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	name := models.GetSetting("theme")
-	if name == "" {
+	name := filepath.Base(strings.TrimSpace(models.GetSetting("theme")))
+	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, ".") {
 		name = "default"
 	}
 	var css string
 	if name != "default" {
-		if b, err := os.ReadFile(filepath.Join(config.Cfg.DataDir, "themes", name, "style.css")); err == nil {
-			css = string(b)
+		themesDir := filepath.Clean(filepath.Join(config.Cfg.DataDir, "themes"))
+		themeFile := filepath.Clean(filepath.Join(themesDir, name, "style.css"))
+		// 只允许读取 themes/<单层目录>/style.css
+		if strings.HasPrefix(themeFile, themesDir+string(os.PathSeparator)) {
+			if b, err := os.ReadFile(themeFile); err == nil {
+				css = string(b)
+			}
 		}
 	}
 	if css == "" {
 		css = embeddedThemeCSS() // 主题缺失/损坏时回退默认主题
 	}
-	// 主题背景：后台设置的主题背景图优先
-	if bg := models.GetSetting("theme_bg"); bg != "" {
+	// 主题背景：后台设置的主题背景图优先（再次校验，防止旧数据/插件写入注入值）
+	if bg := models.GetSetting("theme_bg"); bg != "" && safeBackgroundURL(bg) {
 		css = fmt.Sprintf(":root{--clv-bg-image:url('%s');}\n", bg) + css
 	}
 	// 应用型插件可追加/改写全站样式（filter.theme.css）
@@ -654,8 +859,11 @@ func AdminReportHandle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
+	case "keep":
+		// 人工判定保留：标记已审，避免下一轮 AI 巡查再次推翻人工结论。
+		_, _ = database.DB.Exec("UPDATE posts SET ai_reviewed=1 WHERE id=?", postID)
 	case "hide":
-		_, _ = database.DB.Exec("UPDATE posts SET status=0 WHERE id=?", postID)
+		_, _ = database.DB.Exec("UPDATE posts SET status=0, ai_reviewed=1 WHERE id=?", postID)
 	case "delete":
 		deletePostCascade(postID)
 	}
@@ -704,21 +912,38 @@ func AdminUserStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := formInt64(r, "id")
+	if id <= 0 {
+		http.Error(w, "用户 ID 无效", http.StatusBadRequest)
+		return
+	}
 	status := int64(1)
 	if r.FormValue("status") == "0" {
 		status = 0
 	}
-	_, _ = database.DB.Exec("UPDATE users SET status=? WHERE id=?", status, id)
+	if _, err := database.DB.Exec("UPDATE users SET status=? WHERE id=?", status, id); err != nil {
+		http.Error(w, "操作失败", http.StatusInternalServerError)
+		return
+	}
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
 
-// AdminUserDelete 删除用户及其全部帖子
+// AdminUserDelete 删除用户及其全部帖子、评论、聊天、评分等关联数据
 func AdminUserDelete(w http.ResponseWriter, r *http.Request) {
 	if a := requireAdmin(w, r, models.PermUsers); a == nil {
 		return
 	}
 	id := formInt64(r, "id")
-	avatar := models.QueryStr("SELECT IFNULL(avatar,'') FROM users WHERE id=?", id)
+	// id=0 会匹配所有匿名内容（SELECT ... WHERE user_id=0），必须拒绝。
+	if id <= 0 {
+		http.Error(w, "用户 ID 无效", http.StatusBadRequest)
+		return
+	}
+	u := models.GetUserByID(id)
+	if u == nil {
+		http.NotFound(w, r)
+		return
+	}
+	avatar := u.Avatar
 	rows, err := database.DB.Query("SELECT id FROM posts WHERE user_id=?", id)
 	if err == nil {
 		var ids []int64
@@ -732,8 +957,34 @@ func AdminUserDelete(w http.ResponseWriter, r *http.Request) {
 			deletePostCascade(pid)
 		}
 	}
+	// 该用户在他帖下的评论：先记录受影响帖子，删除后重算计数。
+	var affected []int64
+	if rows, err := database.DB.Query("SELECT DISTINCT post_id FROM comments WHERE user_id=?", id); err == nil {
+		for rows.Next() {
+			var pid int64
+			if rows.Scan(&pid) == nil {
+				affected = append(affected, pid)
+			}
+		}
+		rows.Close()
+	}
+	for _, table := range []string{"comments", "chat_messages", "food_places", "food_ratings", "food_reviews", "coin_tips", "contact_messages"} {
+		if table == "coin_tips" {
+			_, _ = database.DB.Exec("DELETE FROM coin_tips WHERE from_user_id=? OR to_user_id=?", id, id)
+			continue
+		}
+		// contact_messages 可能不存在于旧库，忽略错误即可。
+		_, _ = database.DB.Exec("DELETE FROM "+table+" WHERE user_id=?", id)
+	}
+	_, _ = database.DB.Exec("DELETE FROM likes WHERE fingerprint=?", "u"+int64ToStr(id))
+	_, _ = database.DB.Exec("DELETE FROM user_prefs WHERE user_id=?", id)
+	_, _ = database.DB.Exec("DELETE FROM user_cards WHERE user_id=?", id)
+	_, _ = database.DB.Exec("DELETE FROM password_resets WHERE user_id=?", id)
 	if _, err := database.DB.Exec("DELETE FROM users WHERE id=?", id); err == nil {
 		util.RemoveAvatar(avatar) // 用户删除后清理头像文件
+		for _, pid := range affected {
+			recountComments(pid)
+		}
 	}
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
@@ -777,8 +1028,13 @@ func AdminCreate(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
 	role := r.FormValue("role")
-	if !usernameRe.MatchString(username) || len(password) < 6 {
-		http.Error(w, "用户名或密码不符合要求", http.StatusBadRequest)
+	if !usernameRe.MatchString(username) || len(password) < 6 || len(password) > util.MaxPasswordBytes {
+		http.Error(w, "用户名或密码不符合要求（密码 6-72 字节）", http.StatusBadRequest)
+		return
+	}
+	hash := util.HashPassword(password)
+	if hash == "" {
+		http.Error(w, "密码处理失败，请更换密码后重试", http.StatusBadRequest)
 		return
 	}
 	if role != "super" {
@@ -798,7 +1054,7 @@ func AdminCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := database.DB.Exec(
 		"INSERT INTO admins(username,password,role,perms,created_at) VALUES(?,?,?,?,?)",
-		username, util.HashPassword(password), role, perms, models.Now()); err != nil {
+		username, hash, role, perms, models.Now()); err != nil {
 		http.Error(w, "创建失败（用户名可能重复）", http.StatusBadRequest)
 		return
 	}
@@ -812,8 +1068,15 @@ func AdminDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := formInt64(r, "id")
+	if id <= 0 {
+		http.Error(w, "管理员 ID 无效", http.StatusBadRequest)
+		return
+	}
 	if id != a.ID {
 		_, _ = database.DB.Exec("DELETE FROM admins WHERE id=?", id)
+	} else {
+		http.Error(w, "不能删除当前登录的管理员", http.StatusBadRequest)
+		return
 	}
 	http.Redirect(w, r, "/admin/admins", http.StatusSeeOther)
 }
@@ -885,7 +1148,7 @@ func AdminPlugins(w http.ResponseWriter, r *http.Request) {
 			configs[p.Name] = plugin.GetConfig(&p)
 		}
 		if list[i].App {
-			infos[list[i].Name] = plugin.AppInfoOf(list[i].Name)
+			infos[list[i].Name] = plugin.AppInfoOf(list[i].Dir)
 		}
 	}
 	Render(w, r, "admin_layout.html", "pg_admin_plugins", map[string]any{
@@ -902,9 +1165,21 @@ func AdminPluginReload(w http.ResponseWriter, r *http.Request) {
 	if a := requireAdmin(w, r, models.PermPlugin); a == nil {
 		return
 	}
-	name := filepath.Base(r.FormValue("name"))
-	if err := plugin.ReloadApp(name); err != nil {
-		util.Log("error", "插件 %s 重载失败: %v", name, err)
+	name := r.FormValue("name")
+	p := plugin.Find(name)
+	if p == nil {
+		http.Error(w, "插件不存在", http.StatusNotFound)
+		return
+	}
+	// 已禁用插件不应被“重载”意外启动
+	set := plugin.Enabled(p.Name)
+	if !set {
+		plugin.UnloadApp(p.Dir)
+		http.Redirect(w, r, "/admin/plugins", http.StatusSeeOther)
+		return
+	}
+	if err := plugin.ReloadApp(p.Dir); err != nil {
+		util.Log("error", "插件 %s 重载失败: %v", p.Name, err)
 	}
 	http.Redirect(w, r, "/admin/plugins", http.StatusSeeOther)
 }
@@ -943,13 +1218,13 @@ func AdminPluginConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "表单提交失败：文件超过 20MB 或格式错误", http.StatusBadRequest)
 		return
 	}
-	name := filepath.Base(r.FormValue("plugin"))
-	p, ok := plugin.Load()[name]
-	if !ok {
+	p := plugin.Find(r.FormValue("plugin"))
+	if p == nil {
 		http.Redirect(w, r, "/admin/plugins", http.StatusSeeOther)
 		return
 	}
-	old := plugin.ConfigOf(name)
+	name := p.Name
+	old := plugin.ConfigOf(p.Name)
 	values := map[string]string{}
 	for _, f := range p.Config {
 		if f.Key == "" {
@@ -971,7 +1246,7 @@ func AdminPluginConfig(w http.ResponseWriter, r *http.Request) {
 			}
 			switch {
 			case fh != nil && fh.Size > 0:
-				url, err := savePluginAsset(name, fh)
+				url, err := savePluginAsset(p.SlugOf(), fh)
 				if err != nil {
 					http.Error(w, "上传失败："+err.Error(), http.StatusBadRequest)
 					return
@@ -993,10 +1268,10 @@ func AdminPluginConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	util.Log("info", "插件 %s 配置已更新", name)
-	// 应用型插件：配置变更后重载，确保 setup() 读到新配置
-	if p, ok := plugin.Load()[name]; ok && p.IsApp() {
-		if err := plugin.ReloadApp(name); err != nil {
-			util.Log("error", "应用型插件 %s 重载失败: %v", name, err)
+	// 应用型插件：仅在已启用时重载，确保 setup() 读到新配置；禁用插件不得被意外启动。
+	if p.IsApp() && plugin.Enabled(p.Name) {
+		if err := plugin.ReloadApp(p.Dir); err != nil {
+			util.Log("error", "应用型插件 %s 重载失败: %v", p.Name, err)
 		}
 	}
 	http.Redirect(w, r, "/admin/plugins", http.StatusSeeOther)
@@ -1018,7 +1293,10 @@ func savePluginAsset(pluginName string, fh *multipart.FileHeader) (string, error
 	if !pluginAssetExts[ext] {
 		return "", fmt.Errorf("不支持的音频格式（支持 mp3 / m4a / aac / ogg / opus / wav / flac）")
 	}
-	sub := filepath.Base(pluginName)
+	sub, ok := util.SafePathSegment(pluginName)
+	if !ok {
+		return "", fmt.Errorf("插件标识不合法")
+	}
 	dir := filepath.Join(config.Cfg.UploadDir, "plugins", sub)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
@@ -1074,13 +1352,18 @@ func AdminPluginUpload(w http.ResponseWriter, r *http.Request) {
 	if a := requireAdmin(w, r, models.PermPlugin); a == nil {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 55<<20)
 	f, _, err := r.FormFile("file")
 	if err != nil {
-		http.Error(w, "请选择插件压缩包", http.StatusBadRequest)
+		http.Error(w, "请选择插件压缩包（最大 50MB）", http.StatusBadRequest)
 		return
 	}
 	defer f.Close()
-	data, _ := io.ReadAll(io.LimitReader(f, 50<<20))
+	data, err := io.ReadAll(io.LimitReader(f, 50<<20))
+	if err != nil || len(data) == 0 {
+		http.Error(w, "读取插件压缩包失败", http.StatusBadRequest)
+		return
+	}
 	if err := plugin.Install("upload.zip", data); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -1095,17 +1378,21 @@ func AdminPluginToggle(w http.ResponseWriter, r *http.Request) {
 	if a := requireAdmin(w, r, models.PermPlugin); a == nil {
 		return
 	}
-	name := filepath.Base(r.FormValue("name"))
+	p := plugin.Find(r.FormValue("name"))
+	if p == nil {
+		http.Error(w, "插件不存在", http.StatusNotFound)
+		return
+	}
 	on := r.FormValue("on") == "1"
-	plugin.SetEnabled(name, on)
+	plugin.SetEnabled(p.Name, on)
 	if on {
-		if p, ok := plugin.Load()[name]; ok && p.IsApp() {
-			if err := plugin.LoadApp(name); err != nil {
-				util.Log("error", "应用型插件 %s 加载失败: %v", name, err)
+		if p.IsApp() {
+			if err := plugin.LoadApp(p.Dir); err != nil {
+				util.Log("error", "应用型插件 %s 加载失败: %v", p.Name, err)
 			}
 		}
 	} else {
-		plugin.UnloadApp(name)
+		plugin.UnloadApp(p.Dir)
 	}
 	ReloadTemplates() // 插件可能带有模板覆盖
 	http.Redirect(w, r, "/admin/plugins", http.StatusSeeOther)
@@ -1116,9 +1403,17 @@ func AdminPluginDelete(w http.ResponseWriter, r *http.Request) {
 	if a := requireAdmin(w, r, models.PermPlugin); a == nil {
 		return
 	}
-	name := filepath.Base(r.FormValue("name"))
-	plugin.UnloadApp(name) // 应用型插件先停止运行时再删除目录
-	_ = plugin.Remove(name)
+	p := plugin.Find(r.FormValue("name"))
+	if p == nil {
+		http.Error(w, "插件不存在", http.StatusNotFound)
+		return
+	}
+	plugin.UnloadApp(p.Dir) // 应用型插件先停止运行时再删除目录
+	if err := plugin.Remove(p.Name); err != nil {
+		util.Log("error", "删除插件 %s 失败: %v", p.Name, err)
+		http.Error(w, "删除插件失败", http.StatusInternalServerError)
+		return
+	}
 	ReloadTemplates()
 	http.Redirect(w, r, "/admin/plugins", http.StatusSeeOther)
 }
@@ -1194,7 +1489,9 @@ func AdminUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	url := models.GetSetting("update_url")
 	result := map[string]any{"current": config.Version, "url": url}
-	if url != "" {
+	if url != "" && util.SecureRemoteURL(url) != nil {
+		result["error"] = "更新接口地址不安全（必须为 HTTPS）"
+	} else if url != "" {
 		client := &http.Client{Timeout: 10 * time.Second}
 		if resp, err := client.Get(url); err == nil {
 			var info struct {
@@ -1208,7 +1505,7 @@ func AdminUpdate(w http.ResponseWriter, r *http.Request) {
 				result["notes"] = info.Notes
 				result["download"] = info.Download
 				result["sha256"] = info.SHA256
-				result["upToDate"] = info.Version == "" || info.Version <= config.Version
+				result["upToDate"] = info.Version == "" || compareVersions(info.Version, config.Version) <= 0
 			}
 			resp.Body.Close()
 		} else {

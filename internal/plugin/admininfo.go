@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"clearlove/internal/database"
+	"clearlove/internal/util"
 )
 
 // JobInfo 后台展示用的定时任务信息
@@ -63,11 +64,14 @@ func AppInfoOf(dir string) AppInfo {
 func EnabledTemplateDirs() []string {
 	enabled := enabledSet()
 	var out []string
-	for name, p := range cachedPlugins() {
+	for _, p := range sortedPluginList(cachedPlugins()) {
 		if !enabled[p.Name] {
 			continue
 		}
-		dir := filepath.Join(dir(), filepath.Base(name), "templates")
+		if _, ok := util.SafePathSegment(p.Dir); !ok {
+			continue
+		}
+		dir := filepath.Join(dir(), p.Dir, "templates")
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
 			out = append(out, dir)
 		}

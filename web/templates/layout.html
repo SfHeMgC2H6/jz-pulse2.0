@@ -103,7 +103,7 @@ setTimeout(function () {
 {{end}}
 
 {{$isFood := or (eq .Page "pg_food") (eq .Page "pg_food_detail")}}
-{{if and (or (not $isFood) .canFood) (ne .Page "pg_food_new") (ne .Page "pg_chat")}}
+{{if and (or (not $isFood) .canFood) (ne .Page "pg_food_new") (ne .Page "pg_chat") (ne .Page "pg_install")}}
 <a class="fab" href="{{if $isFood}}/food/new{{else}}/compose{{end}}" aria-label="{{if $isFood}}添加店铺{{else}}发帖{{end}}" title="{{if $isFood}}添加店铺{{else}}发帖{{end}}">
   <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
 </a>

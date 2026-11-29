@@ -784,7 +784,14 @@ func applyPostAction(postID int64, action, reason string) {
 func applyCommentAction(commentID int64, action string) {
 	switch action {
 	case "hide":
+		var postID int64
+		_ = database.DB.QueryRow("SELECT post_id FROM comments WHERE id=?", commentID).Scan(&postID)
 		_, _ = database.DB.Exec("UPDATE comments SET status=0 WHERE id=?", commentID)
+		if postID > 0 {
+			_, _ = database.DB.Exec(
+				"UPDATE posts SET comment_count=(SELECT COUNT(1) FROM comments WHERE post_id=? AND status=1) WHERE id=?",
+				postID, postID)
+		}
 	case "delete":
 		var postID int64
 		_ = database.DB.QueryRow("SELECT post_id FROM comments WHERE id=?", commentID).Scan(&postID)

@@ -95,7 +95,8 @@ func guardCompose(nickname, adminUser, adminPass, ip string) (int, []string, int
 			}
 		}
 	}
-	// 应用型插件可追加/放宽守卫要求（filter.compose.guard）
+	// 应用型插件只能“追加”守卫要求与标识，不能移除内置的管理员专享昵称校验，
+	// 否则插件可把 require 改回 false 却保留「管理员」标识，形成身份伪造。
 	if plugin.HasApps() {
 		out := plugin.ApplyFilterValue("filter.compose.guard", map[string]any{
 			"require":  needAdmin,
@@ -104,12 +105,17 @@ func guardCompose(nickname, adminUser, adminPass, ip string) (int, []string, int
 			"message":  msg,
 		}, nil)
 		if m, ok := out.(map[string]any); ok {
-			needAdmin = boolOfAny(m["require"])
-			if v := strOfAny(m["message"]); v != "" {
-				msg = v
+			if boolOfAny(m["require"]) {
+				needAdmin = true
 			}
+			if msg == "" {
+				if v := strOfAny(m["message"]); v != "" {
+					msg = v
+				}
+			}
+			// 合并而不是替换：内置「管理员」标识不能通过返回值消失。
 			if list := anyToStrings(m["labels"]); list != nil {
-				labels = list
+				labels = models.MergeBadges(labels, list)
 			}
 		}
 	}
@@ -318,7 +324,7 @@ func PostDetail(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"post":     *card,
 		"comments": allComments(id),
-		"canEdit":  (u != nil && u.ID == card.UserID) || a != nil,
+		"canEdit":  (u != nil && u.ID == card.UserID) || (a != nil && a.HasPerm(models.PermPosts)),
 		"rules":    models.GetSetting("community_rules"),
 	}
 	Render(w, r, "layout.html", "pg_detail", data)
@@ -485,6 +491,7 @@ func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var uploadBytes int64
 	for _, fh := range vids {
 		ext := strings.ToLower(path.Ext(fh.Filename))
 		if !util.IsVideoExt(ext) {
@@ -495,19 +502,34 @@ func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "单个视频不能超过 70MB")
 			return
 		}
+		uploadBytes += fh.Size
+	}
+	for _, fh := range imgs {
+		uploadBytes += fh.Size
+	}
+	quotaKey, quotaLimit := "up-ip:"+util.ClientIP(r), util.MaxDailyIPUpload
+	if user != nil {
+		quotaKey, quotaLimit = "up-user:"+int64ToStr(user.ID), util.MaxDailyUserUpload
+	}
+	if !util.AllowUploadBytes(quotaKey, uploadBytes, quotaLimit) {
+		fail(w, http.StatusTooManyRequests, "今日上传额度已用完，请明天再试")
+		return
 	}
 	var media []struct {
 		typ  string
 		path string
 	}
 	var mediaPaths []string // 供 AI 图片审核
+	var savedPaths []string // 全部已落盘媒体，失败时统一清理
 	for _, fh := range imgs {
 		p, err := util.SaveImage(fh)
 		if err != nil {
+			cleanupMediaPaths(savedPaths)
 			fail(w, 400, err.Error())
 			return
 		}
 		mediaPaths = append(mediaPaths, p)
+		savedPaths = append(savedPaths, p)
 		media = append(media, struct {
 			typ  string
 			path string
@@ -516,9 +538,11 @@ func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	for _, fh := range vids {
 		p, err := util.SaveVideo(fh)
 		if err != nil {
+			cleanupMediaPaths(savedPaths)
 			fail(w, 400, err.Error())
 			return
 		}
+		savedPaths = append(savedPaths, p)
 		media = append(media, struct {
 			typ  string
 			path string
@@ -537,10 +561,12 @@ func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			ai.LogFailure("发帖预审", err)
 			if models.GetSetting("ai_precheck_fail") != "open" {
+				cleanupMediaPaths(savedPaths)
 				fail(w, 503, "自动审核服务暂时不可用，请稍后再试")
 				return
 			}
 		} else if bad {
+			cleanupMediaPaths(savedPaths)
 			fail(w, 422, "内容未通过自动审核："+reason+"，请修改后重新发布")
 			return
 		}
@@ -552,12 +578,13 @@ func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
 		userIDOf(user), nickname, content, topicID, util.ClientIP(r), fp, isAdmin,
 		models.BadgesJSON(badgeList), models.Now())
 	if err != nil {
+		cleanupMediaPaths(savedPaths)
 		fail(w, 500, "发布失败，请稍后重试")
 		return
 	}
 	pid, _ := res.LastInsertId()
 	models.AwardDailyPost(userIDOf(user))
-	models.AddEvent("post", userIDOf(user), 0, pid, 0)
+	addPostEvent(pid, userIDOf(user), nickname, content)
 	for _, m := range media {
 		_, _ = database.DB.Exec(
 			"INSERT INTO medias(post_id,type,path,created_at) VALUES(?,?,?,?)", pid, m.typ, m.path, models.Now())
@@ -649,17 +676,42 @@ func addComment(postID int64, nickname, content, fp string, u *models.User) (int
 		return 0, "评论失败，请稍后重试"
 	}
 	cid, _ := res.LastInsertId()
-	_, _ = database.DB.Exec("UPDATE posts SET comment_count=comment_count+1 WHERE id=?", postID)
-	var ownerID int64
-	_ = database.DB.QueryRow("SELECT user_id FROM posts WHERE id=?", postID).Scan(&ownerID)
-	if ownerID > 0 {
-		models.AddEvent("comment", userIDOf(u), ownerID, postID, cid)
-	}
+	recountComments(postID)
+	addCommentEvent(postID, nickname, content, userIDOf(u))
 	plugin.Emit("comment_created", map[string]any{"post_id": postID, "content": content})
 	return cid, ""
 }
 
-// PostEdit 编辑自己的帖子（管理员亦可）
+// recountComments 按可见评论数重算 comment_count，避免隐藏/删除评论导致计数漂移。
+func recountComments(postID int64) {
+	if postID <= 0 {
+		return
+	}
+	_, _ = database.DB.Exec(
+		"UPDATE posts SET comment_count=(SELECT COUNT(1) FROM comments WHERE post_id=? AND status=1) WHERE id=?",
+		postID, postID)
+}
+
+// cleanupMediaPaths 删除已落盘但未入库的媒体文件（发帖失败补偿）。
+func cleanupMediaPaths(paths []string) {
+	for _, p := range paths {
+		util.RemoveUpload(p)
+	}
+}
+
+// canManagePost 判断当前身份是否可以编辑/删除帖子：
+// 作者本人，或拥有「帖子管理」权限组的管理员。普通自定义管理员（仅公告/举报等权限）不允许。
+func canManagePost(u *models.User, a *models.Admin, p *models.Post) bool {
+	if p == nil {
+		return false
+	}
+	if u != nil && u.ID == p.UserID {
+		return true
+	}
+	return a != nil && a.HasPerm(models.PermPosts)
+}
+
+// PostEdit 编辑自己的帖子（管理员需 posts 权限）
 func PostEdit(w http.ResponseWriter, r *http.Request) {
 	id := pathInt64(r, "id")
 	p := loadPost(id)
@@ -667,16 +719,14 @@ func PostEdit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	u := CurrentUser(r)
-	a := CurrentAdmin(r)
-	if (u == nil || u.ID != p.UserID) && a == nil {
+	if !canManagePost(CurrentUser(r), CurrentAdmin(r), p) {
 		http.Error(w, "没有编辑权限", http.StatusForbidden)
 		return
 	}
 	Render(w, r, "layout.html", "pg_edit", map[string]any{"post": p})
 }
 
-// PostEditSave 保存编辑（仅文字内容）
+// PostEditSave 保存编辑（仅文字内容）。编辑与发帖走同一套内容过滤 + AI 审核。
 func PostEditSave(w http.ResponseWriter, r *http.Request) {
 	id := pathInt64(r, "id")
 	p := loadPost(id)
@@ -684,18 +734,31 @@ func PostEditSave(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	u := CurrentUser(r)
-	a := CurrentAdmin(r)
-	if (u == nil || u.ID != p.UserID) && a == nil {
+	if !canManagePost(CurrentUser(r), CurrentAdmin(r), p) {
 		http.Error(w, "没有编辑权限", http.StatusForbidden)
 		return
 	}
-	content := util.StripHTML(r.FormValue("content"))
+	content := plugin.ApplyFilterStr("filter.content", util.StripHTML(r.FormValue("content")))
 	if content == "" || len([]rune(content)) > 3000 {
 		http.Error(w, "内容需为 1-3000 字", http.StatusBadRequest)
 		return
 	}
-	if _, err := database.DB.Exec("UPDATE posts SET content=? WHERE id=?", content, id); err != nil {
+	// 编辑同样执行 AI 预审，防止“先发正常内容、再改成违规内容”绕过审核。
+	if models.GetSetting("ai_precheck") == "1" {
+		bad, reason, err := ai.Moderate(content, nil)
+		if err != nil {
+			ai.LogFailure("编辑预审", err)
+			if models.GetSetting("ai_precheck_fail") != "open" {
+				http.Error(w, "自动审核服务暂时不可用，请稍后再试", http.StatusServiceUnavailable)
+				return
+			}
+		} else if bad {
+			http.Error(w, "内容未通过自动审核："+reason, http.StatusUnprocessableEntity)
+			return
+		}
+	}
+	// ai_reviewed=0 让后台巡查重新审核编辑后的内容。
+	if _, err := database.DB.Exec("UPDATE posts SET content=?, ai_reviewed=0 WHERE id=?", content, id); err != nil {
 		http.Error(w, "保存失败", http.StatusInternalServerError)
 		return
 	}
@@ -707,7 +770,7 @@ func PostEditSave(w http.ResponseWriter, r *http.Request) {
 func loadPost(id int64) *models.Post {
 	p := &models.Post{}
 	err := database.DB.QueryRow(
-		"SELECT id,user_id,IFNULL(nickname,'匿名'),IFNULL(content,''),topic_id,status,like_count,comment_count,IFNULL(is_admin,0),IFNULL(badges,''),IFNULL(created_at,'') FROM posts WHERE id=?", id,
+		"SELECT id,IFNULL(user_id,0),IFNULL(nickname,'匿名'),IFNULL(content,''),IFNULL(topic_id,0),IFNULL(status,1),IFNULL(like_count,0),IFNULL(comment_count,0),IFNULL(is_admin,0),IFNULL(badges,''),IFNULL(created_at,'') FROM posts WHERE id=?", id,
 	).Scan(&p.ID, &p.UserID, &p.Nickname, &p.Content, &p.TopicID, &p.Status, &p.LikeCount, &p.CommentCount, &p.IsAdmin, &p.BadgesRaw, &p.CreatedAt)
 	if err != nil {
 		return nil
@@ -715,7 +778,7 @@ func loadPost(id int64) *models.Post {
 	return p
 }
 
-// PostDelete 删除帖子（本人或管理员），级联清理关联数据
+// PostDelete 删除帖子（本人，或拥有 posts 权限的管理员），级联清理关联数据
 func PostDelete(w http.ResponseWriter, r *http.Request) {
 	id := pathInt64(r, "id")
 	p := loadPost(id)
@@ -723,9 +786,7 @@ func PostDelete(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	u := CurrentUser(r)
-	a := CurrentAdmin(r)
-	if (u == nil || u.ID != p.UserID) && a == nil {
+	if !canManagePost(CurrentUser(r), CurrentAdmin(r), p) {
 		http.Error(w, "没有删除权限", http.StatusForbidden)
 		return
 	}
@@ -738,8 +799,11 @@ func PostDelete(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// deletePostCascade 删除帖子及其评论、媒体、点赞（并清理磁盘媒体文件）
+// deletePostCascade 删除帖子及其评论、媒体、点赞、举报、投币记录（并清理磁盘媒体文件）
 func deletePostCascade(id int64) {
+	if id <= 0 {
+		return
+	}
 	// 先取媒体路径，删除后清理磁盘文件
 	if rows, err := database.DB.Query("SELECT IFNULL(path,'') FROM medias WHERE post_id=?", id); err == nil {
 		for rows.Next() {
@@ -750,7 +814,7 @@ func deletePostCascade(id int64) {
 		}
 		rows.Close()
 	}
-	for _, t := range []string{"comments", "medias", "likes"} {
+	for _, t := range []string{"comments", "medias", "likes", "reports", "coin_tips"} {
 		_, _ = database.DB.Exec("DELETE FROM "+t+" WHERE post_id=?", id)
 	}
 	_, _ = database.DB.Exec("DELETE FROM posts WHERE id=?", id)
@@ -845,6 +909,8 @@ func Profile(w http.ResponseWriter, r *http.Request) {
 		"ownerLevel": models.LevelForExp(u.Exp),
 		"card":       models.GetCard(uid),
 		"self":       self != nil && self.ID == uid, "admin": a != nil,
+		"err": r.URL.Query().Get("err"),
+		"pw":  r.URL.Query().Get("pw") == "1",
 	})
 }
 

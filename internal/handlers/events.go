@@ -80,17 +80,27 @@ func APIEvents(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "读取通知失败")
 		return
 	}
-	defer rows.Close()
+	// 先把结果集读完并关闭，再做可见性查询：
+	// 否则在遍历 Rows 期间发起新查询会占用第二条连接，SQLite 连接池小的时候会死锁。
+	var raw []eventItem
+	for rows.Next() {
+		var item eventItem
+		if err := rows.Scan(&item.ID, &item.Type, &item.PostID, &item.ActorID,
+			&item.Actor, &item.RefID, &item.Excerpt); err == nil {
+			raw = append(raw, item)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		fail(w, http.StatusInternalServerError, "读取通知失败")
+		return
+	}
+	rows.Close()
 
 	events := make([]eventItem, 0, limit)
 	cursor := after
 	visibleCache := make(map[int64]bool)
-	for rows.Next() {
-		var item eventItem
-		if err := rows.Scan(&item.ID, &item.Type, &item.PostID, &item.ActorID,
-			&item.Actor, &item.RefID, &item.Excerpt); err != nil {
-			continue
-		}
+	for _, item := range raw {
 		// 先推进游标再过滤：自己的操作、隐藏帖都不能让客户端反复拉取同一条事件。
 		if item.ID > cursor {
 			cursor = item.ID
@@ -110,10 +120,6 @@ func APIEvents(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		events = append(events, item)
-	}
-	if err := rows.Err(); err != nil {
-		fail(w, http.StatusInternalServerError, "读取通知失败")
-		return
 	}
 	okJSON(w, map[string]any{
 		"user_id": u.ID,

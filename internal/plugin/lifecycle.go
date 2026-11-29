@@ -15,15 +15,15 @@ import (
 
 // Boot 启动时加载全部已启用的应用型插件（A 型插件无需加载，按请求即时解析）
 func Boot() {
-	for name, p := range Load() {
+	for _, p := range Load() {
 		if !p.IsApp() {
 			continue
 		}
 		if !enabledSet()[p.Name] {
 			continue
 		}
-		if err := LoadApp(name); err != nil {
-			util.Log("error", "应用型插件 %s 加载失败: %v", name, err)
+		if err := LoadApp(p.Dir); err != nil {
+			util.Log("error", "应用型插件 %s 加载失败: %v", p.Name, err)
 			logPlugin(p.SlugOf(), "load_error", err.Error(), 0)
 		}
 	}
@@ -31,11 +31,18 @@ func Boot() {
 
 // LoadApp 加载并启动一个应用型插件（幂等：重复调用会先卸载）
 func LoadApp(dir string) error {
-	dir = filepath.Base(strings.TrimSpace(dir))
-	if dir == "" || dir == "." {
+	dir = strings.TrimSpace(dir)
+	dirName, ok := util.SafePathSegment(dir)
+	if !ok {
 		return errors.New("无效的插件目录")
 	}
+	dir = dirName
 	full := filepath.Join(dir_pluginsDir(), dir)
+	// 二次确认最终路径仍位于插件根目录内（防符号链接/异常目录名越界）。
+	if rel, err := filepath.Rel(dir_pluginsDir(), full); err != nil || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("插件目录越界")
+	}
 	data, err := os.ReadFile(filepath.Join(full, "plugin.json"))
 	if err != nil {
 		return fmt.Errorf("读取 plugin.json 失败: %w", err)
@@ -44,6 +51,7 @@ func LoadApp(dir string) error {
 	if err := unmarshalPlugin(data, &p); err != nil {
 		return err
 	}
+	p.Dir = dir
 	if !p.IsApp() {
 		return errors.New("该插件不是应用型（kind != app），无需加载运行时")
 	}
@@ -74,10 +82,14 @@ func LoadApp(dir string) error {
 		return err
 	}
 
-	// 2) 生命周期：安装回调（仅当标记为首次）
-	ctx2, cancel2 := context.WithTimeout(context.Background(), p.Timeout())
-	callOptional(worker, ctx2, rt, "onInstall")
-	cancel2()
+	// 2) 生命周期：安装回调。用 .clv-installed 标记保证仅首次安装执行。
+	marker := filepath.Join(full, ".clv-installed")
+	if _, err := os.Stat(marker); os.IsNotExist(err) {
+		ctx2, cancel2 := context.WithTimeout(context.Background(), p.Timeout())
+		callOptional(worker, ctx2, rt, "onInstall")
+		cancel2()
+		_ = os.WriteFile(marker, []byte("installed"), 0o600)
+	}
 
 	// 3) setup：注册全部扩展点
 	setupCtx, cancelSetup := context.WithTimeout(context.Background(), setupTimeoutBudget(&p))
@@ -101,10 +113,11 @@ func LoadApp(dir string) error {
 
 // UnloadApp 停止并移除一个应用型插件
 func UnloadApp(dir string) {
-	dir = filepath.Base(strings.TrimSpace(dir))
-	if dir == "" || dir == "." {
+	dirName, ok := util.SafePathSegment(strings.TrimSpace(dir))
+	if !ok {
 		return
 	}
+	dir = dirName
 	if a := GetApp(dir); a != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), a.Plugin.Timeout())
 		callOptional(a.Worker, ctx, a.Worker.rt, "onDisable")

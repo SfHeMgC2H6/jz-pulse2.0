@@ -393,8 +393,8 @@ clv.db.exec("INSERT INTO " + T + "(user_id,day,points,created_at) VALUES(?,?,?,?
 
 | API | 权限 | 说明 |
 |---|---|---|
-| `clv.setting.get(key)` | `settings.read` | 读取站点设置（如 `site_name`） |
-| `clv.setting.all()` | `settings.read` | 读取全部设置（对象） |
+| `clv.setting.get(key)` | `settings.read` | 读取站点设置（如 `site_name`）；SMTP 密码、AI Key 等敏感项还需 `settings.secret` |
+| `clv.setting.all()` | `settings.read` | 读取全部设置（对象，敏感项会被过滤，除非声明 `settings.secret`） |
 | `clv.setting.set(key, value)` | `settings.write` | 写入设置 |
 
 常用设置键（值为字符串，开关用 `"1"` / `"0"`；未列出的键读取返回空串）：
@@ -525,7 +525,8 @@ var u2  = clv.media.saveVideo({ name: "a.mp4", data: base64str });
 |---|---|---|
 | `db` | `clv.db.*`、`clv.table`（写仅限本插件表） | 存取插件自己的数据 |
 | `db.admin` | 放开全库写（含内核表） | 数据修复类工具（谨慎） |
-| `settings.read` | `clv.setting.get/all` | 读取站名、AI 配置 |
+| `settings.read` | `clv.setting.get/all` | 读取站名等普通设置（不含密钥） |
+| `settings.secret` | `clv.setting.get/all` | 额外允许读取 SMTP 密码、AI Key 等敏感设置 |
 | `settings.write` | `clv.setting.set` | 修改站点设置 |
 | `site.read` | 帖子 / 评论 / 用户 / 统计读取 | 排行榜、报表 |
 | `site.write` | 发帖 / 改帖 / 删帖 / 评论 | 定时公告、内容机器人 |

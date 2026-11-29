@@ -14,25 +14,27 @@ import (
 
 // User 注册用户
 type User struct {
-	ID         int64
-	Username   string
-	Email      string
-	Password   string
-	Avatar     string
-	Status     int // 1 正常 0 禁用
-	Exp        int // 等级经验（累计）
-	CoinTenths int // 硬币余额，单位 0.1 枚
-	CreatedAt  string
+	ID             int64
+	Username       string
+	Email          string
+	Password       string
+	Avatar         string
+	Status         int   // 1 正常 0 禁用
+	Exp            int   // 等级经验（累计）
+	CoinTenths     int   // 硬币余额，单位 0.1 枚
+	SessionVersion int64 // 修改密码后递增，使旧会话立即失效
+	CreatedAt      string
 }
 
 // Admin 管理员。Role=super 拥有全部权限；custom 按 Perms 权限组列表判定
 type Admin struct {
-	ID        int64
-	Username  string
-	Password  string
-	Role      string
-	Perms     string // JSON 数组，如 ["posts","users"]
-	CreatedAt string
+	ID             int64
+	Username       string
+	Password       string
+	Role           string
+	Perms          string // JSON 数组，如 ["posts","users"]
+	SessionVersion int64
+	CreatedAt      string
 }
 
 // HasPerm 判断管理员是否拥有某权限组
@@ -175,22 +177,28 @@ func Now() string { return time.Now().UTC().Format(time.RFC3339) }
 
 // GetSetting 读取设置项（带内存缓存）。安装前数据库未连接时返回空串
 func GetSetting(k string) string {
+	v, _ := GetSettingOK(k)
+	return v
+}
+
+// GetSettingOK 读取设置项，并返回“是否存在”。用于区分“未设置”与“显式清空”，
+// 插件配置等场景需要允许管理员保存空值覆盖默认值。
+func GetSettingOK(k string) (string, bool) {
 	if database.DB == nil {
-		return ""
+		return "", false
 	}
 	if v, ok := setCache.Load(k); ok {
 		s, _ := v.(string)
-		return s
+		return s, true
 	}
 	setCacheMu.Lock()
 	defer setCacheMu.Unlock()
 	var v string
-	err := database.DB.QueryRow("SELECT v FROM settings WHERE k=?", k).Scan(&v)
-	if err != nil {
-		return ""
+	if err := database.DB.QueryRow("SELECT v FROM settings WHERE k=?", k).Scan(&v); err != nil {
+		return "", false
 	}
 	setCache.Store(k, v)
-	return v
+	return v, true
 }
 
 // SetSetting 写入设置项并刷新缓存（按驱动选择 UPSERT 语法）
@@ -233,13 +241,13 @@ func QueryStr(q string, args ...any) string {
 
 // GetUserByID 按 ID 查询用户
 func GetUserByID(id int64) *User {
-	if database.DB == nil {
+	if database.DB == nil || id <= 0 {
 		return nil
 	}
 	u := &User{}
 	err := database.DB.QueryRow(
-		"SELECT id,username,email,password,IFNULL(avatar,''),status,IFNULL(exp,0),IFNULL(coin_tenths,0),IFNULL(created_at,'') FROM users WHERE id=?", id,
-	).Scan(&u.ID, &u.Username, &u.Email, &u.Password, &u.Avatar, &u.Status, &u.Exp, &u.CoinTenths, &u.CreatedAt)
+		"SELECT id,username,email,password,IFNULL(avatar,''),status,IFNULL(exp,0),IFNULL(coin_tenths,0),IFNULL(session_version,0),IFNULL(created_at,'') FROM users WHERE id=?", id,
+	).Scan(&u.ID, &u.Username, &u.Email, &u.Password, &u.Avatar, &u.Status, &u.Exp, &u.CoinTenths, &u.SessionVersion, &u.CreatedAt)
 	if err != nil {
 		return nil
 	}
@@ -248,17 +256,71 @@ func GetUserByID(id int64) *User {
 
 // GetAdminByID 按 ID 查询管理员
 func GetAdminByID(id int64) *Admin {
-	if database.DB == nil {
+	if database.DB == nil || id <= 0 {
 		return nil
 	}
 	a := &Admin{}
 	err := database.DB.QueryRow(
-		"SELECT id,username,password,role,IFNULL(perms,'[]'),IFNULL(created_at,'') FROM admins WHERE id=?", id,
-	).Scan(&a.ID, &a.Username, &a.Password, &a.Role, &a.Perms, &a.CreatedAt)
+		"SELECT id,username,password,role,IFNULL(perms,'[]'),IFNULL(session_version,0),IFNULL(created_at,'') FROM admins WHERE id=?", id,
+	).Scan(&a.ID, &a.Username, &a.Password, &a.Role, &a.Perms, &a.SessionVersion, &a.CreatedAt)
 	if err != nil {
 		return nil
 	}
 	return a
+}
+
+// GetUserPassword 读取用户密码哈希（修改密码时校验当前密码）。
+func GetUserPassword(id int64) (string, bool) {
+	if database.DB == nil || id <= 0 {
+		return "", false
+	}
+	var hash string
+	if err := database.DB.QueryRow("SELECT password FROM users WHERE id=?", id).Scan(&hash); err != nil || hash == "" {
+		return "", false
+	}
+	return hash, true
+}
+
+// GetAdminPassword 读取管理员密码哈希。
+func GetAdminPassword(id int64) (string, bool) {
+	if database.DB == nil || id <= 0 {
+		return "", false
+	}
+	var hash string
+	if err := database.DB.QueryRow("SELECT password FROM admins WHERE id=?", id).Scan(&hash); err != nil || hash == "" {
+		return "", false
+	}
+	return hash, true
+}
+
+// BumpUserSessionVersion 递增用户会话版本号，返回新版本；旧会话随即失效。
+func BumpUserSessionVersion(id int64) (int64, error) {
+	if database.DB == nil || id <= 0 {
+		return 0, sql.ErrNoRows
+	}
+	if _, err := database.DB.Exec("UPDATE users SET session_version=IFNULL(session_version,0)+1 WHERE id=?", id); err != nil {
+		return 0, err
+	}
+	var ver int64
+	if err := database.DB.QueryRow("SELECT IFNULL(session_version,0) FROM users WHERE id=?", id).Scan(&ver); err != nil {
+		return 0, err
+	}
+	return ver, nil
+}
+
+// BumpAdminSessionVersion 递增管理员会话版本号。
+func BumpAdminSessionVersion(id int64) (int64, error) {
+	if database.DB == nil || id <= 0 {
+		return 0, sql.ErrNoRows
+	}
+	if _, err := database.DB.Exec("UPDATE admins SET session_version=IFNULL(session_version,0)+1 WHERE id=?", id); err != nil {
+		return 0, err
+	}
+	var ver int64
+	if err := database.DB.QueryRow("SELECT IFNULL(session_version,0) FROM admins WHERE id=?", id).Scan(&ver); err != nil {
+		return 0, err
+	}
+	return ver, nil
 }
 
 // NilCoalesce 兼容空值扫描的辅助
@@ -287,7 +349,7 @@ func (p Prefs) Normalize() Prefs {
 		p.Theme = "auto"
 	}
 	if p.Columns < 1 || p.Columns > 3 {
-		p.Columns = 3
+		p.Columns = 1
 	}
 	if p.FontScale < 80 || p.FontScale > 140 {
 		p.FontScale = 100

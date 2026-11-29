@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"clearlove/internal/ai"
 	"clearlove/internal/database"
@@ -32,6 +33,11 @@ func apiAuth(r *http.Request) (*models.User, bool) {
 
 // CaptchaJSON 获取人机验证码（内联 SVG）
 func CaptchaJSON(w http.ResponseWriter, r *http.Request) {
+	// 按 IP 限频，避免匿名批量生成验证码耗尽内存/CPU。
+	if !util.RateAllow("captcha:"+util.ClientIP(r), 60, time.Minute) {
+		fail(w, http.StatusTooManyRequests, "请求过于频繁，请稍后再试")
+		return
+	}
 	id, svg := util.NewCaptcha()
 	JSON(w, http.StatusOK, map[string]any{"id": id, "svg": svg})
 }
@@ -43,7 +49,18 @@ func APIListPosts(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 30 {
 		limit = 10
 	}
-	okJSON(w, map[string]any{"posts": fetchCards(before, limit, r.URL.Query().Get("topic"))})
+	posts := fetchCards(before, limit, r.URL.Query().Get("topic"))
+	// filter.post.visible 同样作用于列表，避免插件隐藏的内容仍出现在瀑布流。
+	if plugin.HasApps() && len(posts) > 0 {
+		visible := posts[:0]
+		for _, p := range posts {
+			if plugin.ApplyFilterBool("filter.post.visible", true, map[string]any{"post_id": p.ID}) {
+				visible = append(visible, p)
+			}
+		}
+		posts = visible
+	}
+	okJSON(w, map[string]any{"posts": posts})
 }
 
 // APIGetPost 帖子详情（含全部评论，公开访问）
@@ -59,14 +76,19 @@ func APIGetPost(w http.ResponseWriter, r *http.Request) {
 // APILike 点赞/取消点赞（匿名可用，按浏览器指纹去重）
 func APILike(w http.ResponseWriter, r *http.Request) {
 	postID := pathInt64(r, "id")
-	if models.QueryInt("SELECT COUNT(1) FROM posts WHERE id=? AND status=1", postID) == 0 {
+	if postID <= 0 || models.QueryInt("SELECT COUNT(1) FROM posts WHERE id=? AND status=1", postID) == 0 {
 		fail(w, 404, "帖子不存在或不可见")
 		return
 	}
-	// 点赞身份：优先浏览器指纹，登录用户回退到账号 ID
+	if !util.RateAllow("like:"+util.ClientIP(r), 120, time.Minute) {
+		fail(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
+		return
+	}
+	// 点赞身份：登录用户以账号 ID 为准（客户端无法通过轮换指纹绕过去重）；
+	// 匿名用户才使用服务端签名指纹 / 客户端指纹。
 	u := CurrentUser(r)
 	fp := util.FingerprintOf(r)
-	if fp == "" && u != nil {
+	if u != nil {
 		fp = "u" + int64ToStr(u.ID)
 	}
 	if fp == "" {
@@ -75,11 +97,7 @@ func APILike(w http.ResponseWriter, r *http.Request) {
 	}
 	n, liked := toggleLike(postID, fp)
 	if liked {
-		var ownerID int64
-		_ = database.DB.QueryRow("SELECT user_id FROM posts WHERE id=?", postID).Scan(&ownerID)
-		if ownerID > 0 {
-			models.AddEvent("like", userIDOf(u), ownerID, postID, 0)
-		}
+		addLikeEvent(postID, fp)
 		if u != nil {
 			models.AwardDailyLike(u.ID)
 		}
@@ -120,11 +138,12 @@ func APITip(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "每次只能投 1 或 2 枚硬币")
 		return
 	}
-	res, err := models.TipPost(pathInt64(r, "id"), u.ID, body.Coins, body.WithLike, util.FingerprintOf(r))
+	res, err := models.TipPost(pathInt64(r, "id"), u.ID, body.Coins, body.WithLike, "u"+int64ToStr(u.ID))
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	addTipEvent(pathInt64(r, "id"), u.ID, res.RecipientID, res.Coins, u.Username)
 	okJSON(w, map[string]any{
 		"ok":             true,
 		"balance_tenths": res.BalanceTenths,
@@ -164,8 +183,14 @@ func int64ToStr(n int64) string {
 
 // APIComment 发表评论（匿名可用）
 func APIComment(w http.ResponseWriter, r *http.Request) {
-	if middleware.IsFingerprintBanned(util.FingerprintOf(r)) {
+	fp := util.FingerprintOf(r)
+	if middleware.IsFingerprintBanned(fp) {
 		fail(w, 403, "您的浏览器指纹已被封禁")
+		return
+	}
+	if !util.RateAllow("comment:"+util.ClientIP(r), 20, 10*time.Minute) ||
+		!util.RateAllow("comment-fp:"+fp, 20, 10*time.Minute) {
+		fail(w, http.StatusTooManyRequests, "评论过于频繁，请稍后再试")
 		return
 	}
 	postID := formInt64(r, "post_id")
@@ -183,72 +208,18 @@ func APITopics(w http.ResponseWriter, r *http.Request) {
 	okJSON(w, map[string]any{"topics": listTopics()})
 }
 
-// APIEvents 返回当前用户的通知事件（Android 客户端轮询使用）。
-// latest=1 只返回当前最大游标，用于首次安装/切换账号时避免补发历史通知。
-func APIEvents(w http.ResponseWriter, r *http.Request) {
-	u := CurrentUser(r)
-	if u == nil {
-		fail(w, http.StatusUnauthorized, "请先登录")
-		return
-	}
-	if r.URL.Query().Get("latest") == "1" {
-		okJSON(w, map[string]any{
-			"user_id": u.ID,
-			"cursor":  models.QueryInt("SELECT IFNULL(MAX(id),0) FROM events"),
-			"events":  []any{},
-		})
-		return
-	}
-	after := formInt64(r, "after")
-	limit := int(formInt64(r, "limit"))
-	if limit <= 0 || limit > 50 {
-		limit = 20
-	}
-	rows, err := database.DB.Query(`
-		SELECT e.id, e.kind, e.post_id, IFNULL(e.ref_id,0), IFNULL(e.created_at,''),
-		       IFNULL(au.username,'访客'), IFNULL(p.nickname,'匿名'), IFNULL(p.content,'')
-		FROM events e
-		LEFT JOIN users au ON au.id=e.actor_id
-		LEFT JOIN posts p ON p.id=e.post_id
-		WHERE e.id>? AND (e.target_id=0 OR e.target_id=?) AND e.actor_id<>?
-		ORDER BY e.id ASC LIMIT ?`, after, u.ID, u.ID, limit)
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "读取通知失败")
-		return
-	}
-	defer rows.Close()
-	events := make([]map[string]any, 0, limit)
-	cursor := after
-	for rows.Next() {
-		var id, postID, refID int64
-		var kind, createdAt, actor, nickname, content string
-		if rows.Scan(&id, &kind, &postID, &refID, &createdAt, &actor, &nickname, &content) != nil {
-			continue
-		}
-		excerpt := []rune(strings.TrimSpace(content))
-		if len(excerpt) > 80 {
-			excerpt = append(excerpt[:80], '…')
-		}
-		events = append(events, map[string]any{
-			"id":         id,
-			"type":       kind,
-			"post_id":    postID,
-			"ref_id":     refID,
-			"created_at": createdAt,
-			"actor":      actor,
-			"nickname":   nickname,
-			"excerpt":    string(excerpt),
-		})
-		cursor = id
-	}
-	okJSON(w, map[string]any{"user_id": u.ID, "cursor": cursor, "events": events})
-}
-
 // APIReport 提交举报（匿名可用）
 func APIReport(w http.ResponseWriter, r *http.Request) {
+	if !util.RateAllow("report:"+util.ClientIP(r), 10, time.Hour) {
+		fail(w, http.StatusTooManyRequests, "举报过于频繁，请稍后再试")
+		return
+	}
 	postID := formInt64(r, "post_id")
 	reason := util.StripHTML(r.FormValue("reason"))
-	if models.QueryInt("SELECT COUNT(1) FROM posts WHERE id=?", postID) == 0 {
+	if len([]rune(reason)) > 500 {
+		reason = string([]rune(reason)[:500])
+	}
+	if postID <= 0 || models.QueryInt("SELECT COUNT(1) FROM posts WHERE id=?", postID) == 0 {
 		fail(w, 404, "帖子不存在")
 		return
 	}
@@ -297,6 +268,17 @@ func APICreatePost(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "图片最多15张、视频最多3个")
 		return
 	}
+	if !util.RateAllow("apipost:"+util.ClientIP(r), 10, 10*time.Minute) {
+		fail(w, http.StatusTooManyRequests, "发帖过于频繁，请稍后再试")
+		return
+	}
+	// 只允许挂载帖子媒体目录下的文件，防止把他人头像/封面/插件素材挂到帖子后借删除帖子删文件。
+	for _, p := range append(append([]string{}, body.Images...), body.Videos...) {
+		if !util.IsMediaPath(p) {
+			fail(w, 400, "媒体路径不合法")
+			return
+		}
+	}
 	// AI 预审（含图片，需多模态模型；失败按 ai_precheck_fail 策略：open 放行 / closed 拦截）
 	if models.GetSetting("ai_precheck") == "1" {
 		bad, reason, err := ai.Moderate(content, body.Images)
@@ -315,6 +297,9 @@ func APICreatePost(w http.ResponseWriter, r *http.Request) {
 	if nickname == "" {
 		nickname = "匿名"
 	}
+	if len([]rune(nickname)) > 20 {
+		nickname = string([]rune(nickname)[:20])
+	}
 	// 发帖守卫：内置「管理员专享昵称」+ 插件 compose_guard
 	isAdmin, badgeList, code, gErr := guardCompose(nickname,
 		strings.TrimSpace(body.AdminUser), body.AdminPass, util.ClientIP(r))
@@ -328,7 +313,7 @@ func APICreatePost(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := database.DB.Exec(
 		"INSERT INTO posts(user_id,nickname,content,topic_id,ip,fingerprint,status,is_admin,badges,created_at) VALUES(?,?,?,?,?,?,1,?,?,?)",
-		userIDOf(u), nickname, content, topicID, util.ClientIP(r), r.Header.Get("X-Fingerprint"),
+		userIDOf(u), nickname, content, topicID, util.ClientIP(r), util.FingerprintOf(r),
 		isAdmin, models.BadgesJSON(badgeList), models.Now())
 	if err != nil {
 		fail(w, 500, "发布失败")
@@ -336,14 +321,14 @@ func APICreatePost(w http.ResponseWriter, r *http.Request) {
 	}
 	pid, _ := res.LastInsertId()
 	models.AwardDailyPost(userIDOf(u))
-	models.AddEvent("post", userIDOf(u), 0, pid, 0)
+	addPostEvent(pid, userIDOf(u), nickname, content)
 	for _, p := range body.Images {
-		if strings.HasPrefix(p, "/uploads/") {
+		if util.IsMediaPath(p) {
 			_, _ = database.DB.Exec("INSERT INTO medias(post_id,type,path,created_at) VALUES(?,?,?,?)", pid, "image", p, models.Now())
 		}
 	}
 	for _, p := range body.Videos {
-		if strings.HasPrefix(p, "/uploads/") {
+		if util.IsMediaPath(p) {
 			_, _ = database.DB.Exec("INSERT INTO medias(post_id,type,path,created_at) VALUES(?,?,?,?)", pid, "video", p, models.Now())
 		}
 	}
@@ -365,6 +350,15 @@ func APIUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.Close()
+	// 每日上传配额：防止单个账号/IP 反复上传写满磁盘。
+	quotaKey, quotaLimit := "up-ip:"+util.ClientIP(r), util.MaxDailyIPUpload
+	if u := CurrentUser(r); u != nil {
+		quotaKey, quotaLimit = "up-user:"+int64ToStr(u.ID), util.MaxDailyUserUpload
+	}
+	if !util.AllowUploadBytes(quotaKey, fh.Size, quotaLimit) {
+		fail(w, http.StatusTooManyRequests, "今日上传额度已用完，请明天再试")
+		return
+	}
 	var path string
 	switch {
 	case strings.HasPrefix(fh.Header.Get("Content-Type"), "video/"):

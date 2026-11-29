@@ -11,7 +11,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -57,37 +56,228 @@ func (rt *jsRuntime) installDB(clv *goja.Object) error {
 }
 
 // ---------- SQL 安全 ----------
+//
+// 不使用正则做安全边界：正则无法识别逗号连接、多表更新、MySQL 可执行注释、
+// 字符串中的关键字等。这里改为轻量词法分析 + 表引用白名单。
 
-var (
-	reTableRef     = regexp.MustCompile("(?i)\\b(?:into|update|from|table|join)\\s+[`\"']?([a-zA-Z0-9_]+)")
-	reSQLComment   = regexp.MustCompile(`(?s)/\*.*?\*/|--[^\n]*`)
-	reDangerousSQL = regexp.MustCompile(`(?i)\b(pragma|attach|detach|vacuum)\b`)
-)
+type sqlToken struct {
+	kind byte   // i 标识符 / q 引号标识符 / s 字符串 / n 数字 / p 标点
+	val  string // 标识符为小写值
+}
+
+var sqlDangerousWords = map[string]bool{
+	"pragma": true, "attach": true, "detach": true, "vacuum": true,
+	"load_extension": true, "load_file": true, "readfile": true, "writefile": true,
+	"sys_eval": true, "sys_exec": true, "outfile": true, "dumpfile": true,
+	"call": true, "execute": true, "exec": true, "grant": true, "revoke": true,
+	"shutdown": true, "kill": true, "trigger": true, "view": true,
+	"procedure": true, "function": true, "database": true, "schema": true,
+	"sequence": true, "sqlite_master": true, "sqlite_schema": true,
+}
+
+var sqlStopWords = map[string]bool{
+	"where": true, "set": true, "values": true, "value": true, "on": true,
+	"using": true, "order": true, "group": true, "limit": true, "offset": true,
+	"having": true, "union": true, "select": true, "insert": true, "update": true,
+	"delete": true, "into": true, "returning": true, "window": true, "for": true,
+	"lock": true, "partition": true, "join": true, "left": true, "right": true,
+	"inner": true, "outer": true, "cross": true, "natural": true, "straight_join": true,
+	"as": true, "and": true, "or": true, "not": true, "null": true, "is": true,
+}
+
+var sqlTableIntros = map[string]bool{
+	"from": true, "join": true, "straight_join": true, "update": true, "into": true, "table": true,
+}
+
+// tokenizeSQL 把 SQL 切分为安全校验所需的词法单元。
+// 检测到注释（--、/* */、#）或未闭合字符串时返回 false：插件 SQL 不需要注释，
+// 直接拒绝可同时阻断 MySQL 版本注释 /*!50000 ... */ 与 --1 拆词绕过。
+func tokenizeSQL(s string) ([]sqlToken, bool) {
+	var out []sqlToken
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			i++
+		case c == '\'':
+			j := i + 1
+			var b strings.Builder
+			closed := false
+			for j < len(s) {
+				if s[j] == '\'' {
+					if j+1 < len(s) && s[j+1] == '\'' {
+						b.WriteByte('\'')
+						j += 2
+						continue
+					}
+					j++
+					closed = true
+					break
+				}
+				b.WriteByte(s[j])
+				j++
+			}
+			if !closed {
+				return nil, false
+			}
+			out = append(out, sqlToken{'s', b.String()})
+			i = j
+		case c == '"' || c == '`' || c == '[':
+			closer := c
+			if c == '[' {
+				closer = ']'
+			}
+			j := i + 1
+			var b strings.Builder
+			closed := false
+			for j < len(s) {
+				if s[j] == closer {
+					if closer != ']' && j+1 < len(s) && s[j+1] == closer {
+						b.WriteByte(closer)
+						j += 2
+						continue
+					}
+					j++
+					closed = true
+					break
+				}
+				b.WriteByte(s[j])
+				j++
+			}
+			if !closed {
+				return nil, false
+			}
+			out = append(out, sqlToken{'q', strings.ToLower(b.String())})
+			i = j
+		case c == '-' && i+1 < len(s) && s[i+1] == '-':
+			return nil, false
+		case c == '/' && i+1 < len(s) && s[i+1] == '*':
+			return nil, false
+		case c == '#':
+			return nil, false
+		case isSQLIdentStart(c):
+			j := i + 1
+			for j < len(s) && isSQLIdentPart(s[j]) {
+				j++
+			}
+			out = append(out, sqlToken{'i', strings.ToLower(s[i:j])})
+			i = j
+		case c >= '0' && c <= '9':
+			j := i + 1
+			for j < len(s) && (s[j] >= '0' && s[j] <= '9' || s[j] == '.') {
+				j++
+			}
+			out = append(out, sqlToken{'n', s[i:j]})
+			i = j
+		default:
+			out = append(out, sqlToken{'p', string(c)})
+			i++
+		}
+	}
+	return out, true
+}
+
+func isSQLIdentStart(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 0x80
+}
+
+func isSQLIdentPart(c byte) bool {
+	return isSQLIdentStart(c) || c >= '0' && c <= '9' || c == '$'
+}
 
 // sqlAllowed 插件 SQL 管控：
-//   - 声明 db.admin 权限的插件不受限
-//   - 拒绝多语句（分号拆分逐段校验）与 PRAGMA/ATTACH/DETACH/VACUUM 等危险语句
-//   - 读写一致：所有被引用的表必须落在本插件前缀（pl_<slug>_）内；
-//     读取内核表请走 clv.site（site.read 权限），防止仅声明 db 的插件拖库
+//   - 声明 db.admin 权限的插件不受限（需管理员显式授权）
+//   - 拒绝注释、多语句、危险关键字与 CREATE INDEX/TRIGGER 等绕过路径
+//   - 所有被引用的表（含逗号连接、多表更新、子查询）必须落在本插件前缀
 func (rt *jsRuntime) sqlAllowed(sqlText string) bool {
 	if rt.app != nil && rt.app.Plugin.HasPermission("db.admin") {
 		return true
 	}
-	// 去除注释再校验，防止 UPDATE/**/settings 这类拆词绕过
-	cleaned := reSQLComment.ReplaceAllString(sqlText, " ")
-	for _, seg := range strings.Split(cleaned, ";") {
-		seg = strings.TrimSpace(seg)
-		if seg == "" {
-			continue
+	tokens, ok := tokenizeSQL(sqlText)
+	if !ok || len(tokens) == 0 {
+		return false
+	}
+	// 仅允许单条语句；允许结尾分号。
+	stmtEnd := len(tokens)
+	semi := -1
+	for i, t := range tokens {
+		if t.kind == 'p' && t.val == ";" {
+			semi = i
+			break
 		}
-		if reDangerousSQL.MatchString(seg) {
-			return false
-		}
-		prefix := strings.ToLower(rt.plugin.TablePrefix())
-		for _, m := range reTableRef.FindAllStringSubmatch(seg, -1) {
-			if !strings.HasPrefix(strings.ToLower(m[1]), prefix) {
+	}
+	if semi >= 0 {
+		for _, t := range tokens[semi+1:] {
+			if !(t.kind == 'p' && t.val == ";") {
 				return false
 			}
+		}
+		stmtEnd = semi
+	}
+	if stmtEnd == 0 {
+		return false
+	}
+	// 只允许常见的读写语句开头。
+	first := tokens[0]
+	if first.kind != 'i' {
+		return false
+	}
+	switch first.val {
+	case "select", "insert", "replace", "update", "delete", "with", "create", "drop", "alter":
+	default:
+		return false
+	}
+	prefix := strings.ToLower(rt.plugin.TablePrefix())
+	stmts := tokens[:stmtEnd]
+	for _, t := range stmts {
+		if t.kind == 'i' && sqlDangerousWords[t.val] {
+			// 允许列名/别名恰为 function 等词？这些词作为标识符极少见，安全优先直接拒绝。
+			return false
+		}
+	}
+	// CREATE/DROP/ALTER 只允许操作 TABLE（索引请在 clv.table 声明）。
+	if first.val == "create" || first.val == "drop" || first.val == "alter" {
+		hasTable := false
+		for _, t := range stmts {
+			if t.kind == 'i' && t.val == "table" {
+				hasTable = true
+			}
+		}
+		if !hasTable {
+			return false
+		}
+	}
+	// 扫描所有表引用：FROM/JOIN/UPDATE/INTO/TABLE 后的（逗号分隔）标识符。
+	for i := 0; i < len(stmts); i++ {
+		t := stmts[i]
+		if t.kind != 'i' || !sqlTableIntros[t.val] {
+			continue
+		}
+		j := i + 1
+		for j < len(stmts) {
+			cur := stmts[j]
+			if cur.kind != 'i' && cur.kind != 'q' {
+				break // "(" 子查询等：内部 FROM 会在后续扫描中命中
+			}
+			if cur.kind == 'i' && (sqlStopWords[cur.val] || sqlTableIntros[cur.val]) {
+				break
+			}
+			if !strings.HasPrefix(strings.ToLower(cur.val), prefix) {
+				return false
+			}
+			j++
+			// 跳过别名（FROM pl_x AS x / FROM pl_x x）
+			if j < len(stmts) && stmts[j].kind == 'i' && stmts[j].val == "as" {
+				j += 2
+			} else if j < len(stmts) && stmts[j].kind == 'i' &&
+				!sqlStopWords[stmts[j].val] && !sqlTableIntros[stmts[j].val] {
+				j++
+			}
+			if j < len(stmts) && stmts[j].kind == 'p' && stmts[j].val == "," {
+				j++
+				continue
+			}
+			break
 		}
 	}
 	return true

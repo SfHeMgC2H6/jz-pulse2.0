@@ -4,8 +4,10 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Version 当前应用版本号，用于检查更新
@@ -16,14 +18,15 @@ var Cfg Config
 
 // Config 持久化到 data/config.json 的配置项
 type Config struct {
-	Installed  bool   `json:"installed"`   // 是否已完成安装
-	DBType     string `json:"db_type"`     // sqlite | mysql
-	SQLitePath string `json:"sqlite_path"` // SQLite 文件路径
-	MySQLDsn   string `json:"mysql_dsn"`   // MySQL DSN
-	Secret     string `json:"secret"`      // 会话签名密钥
-	DataDir    string `json:"data_dir"`    // 数据目录
-	UploadDir  string `json:"upload_dir"`  // 上传目录
-	Version    string `json:"version"`     // 安装时的程序版本
+	Installed      bool     `json:"installed"`       // 是否已完成安装
+	DBType         string   `json:"db_type"`         // sqlite | mysql
+	SQLitePath     string   `json:"sqlite_path"`     // SQLite 文件路径
+	MySQLDsn       string   `json:"mysql_dsn"`       // MySQL DSN
+	Secret         string   `json:"secret"`          // 会话签名密钥
+	DataDir        string   `json:"data_dir"`        // 数据目录
+	UploadDir      string   `json:"upload_dir"`      // 上传目录
+	Version        string   `json:"version"`         // 安装时的程序版本
+	TrustedProxies []string `json:"trusted_proxies"` // 可信反向代理 IP/CIDR（默认仅回环）
 }
 
 // dir 返回数据目录（默认 ./data）
@@ -49,7 +52,13 @@ func Load() {
 	// 先用环境变量确定目录，才能在正确的路径读取 config.json
 	applyEnvDirs()
 	if b, err := os.ReadFile(Cfg.File()); err == nil {
-		_ = json.Unmarshal(b, &Cfg)
+		if err := json.Unmarshal(b, &Cfg); err != nil {
+			// 配置损坏时不能静默进入“未安装”状态，否则可能被重新安装覆盖。
+			// 保留已读出的目录并标记已安装，让启动流程明确失败而不是降级。
+			fmt.Fprintf(os.Stderr, "配置文件 %s 解析失败: %v（请修复或从备份恢复）\n", Cfg.File(), err)
+			Cfg.Installed = true
+			Cfg.Secret = ""
+		}
 	}
 	if Cfg.DataDir == "" {
 		Cfg.DataDir = "data"
@@ -58,6 +67,14 @@ func Load() {
 		Cfg.UploadDir = "uploads"
 	}
 	applyEnvDirs() // 环境变量优先级最高
+	if v := strings.TrimSpace(os.Getenv("CLEARLOVE_TRUSTED_PROXIES")); v != "" {
+		Cfg.TrustedProxies = nil
+		for _, part := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ';' }) {
+			if part = strings.TrimSpace(part); part != "" {
+				Cfg.TrustedProxies = append(Cfg.TrustedProxies, part)
+			}
+		}
+	}
 }
 
 // applyEnvDirs 应用目录类环境变量
@@ -72,12 +89,21 @@ func applyEnvDirs() {
 
 // Save 将配置写回磁盘（安装完成、升级等场景）
 func Save() error {
-	if err := os.MkdirAll(Cfg.dir(), 0o755); err != nil {
+	if err := os.MkdirAll(Cfg.dir(), 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(&Cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(Cfg.File(), b, 0o600)
+	// 原子写入：先写临时文件再改名，避免断电/崩溃留下半截 config.json。
+	tmp := Cfg.File() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, Cfg.File()); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

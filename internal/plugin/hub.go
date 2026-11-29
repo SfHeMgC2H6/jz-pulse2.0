@@ -74,6 +74,17 @@ func ApplyFilterValue(name string, value any, extra map[string]any) any {
 	return runFilterChain(name, value, extra)
 }
 
+// ApplyFilterValueForPerm 只允许声明了指定权限的插件参与过滤器。
+// 用于 filter.settings.save 这类会改写站点安全配置的钩子。
+func ApplyFilterValueForPerm(name string, value any, extra map[string]any, perm string) any {
+	if len(FilterHooks(name)) == 0 {
+		return value
+	}
+	return runFilterChainFiltered(name, value, extra, func(a *App) bool {
+		return a != nil && a.Plugin != nil && a.Plugin.HasPermission(perm)
+	})
+}
+
 // ApplyFilterBool 布尔过滤器（带上下文字段，如 filter.post.visible）
 func ApplyFilterBool(name string, value bool, extra map[string]any) bool {
 	if len(FilterHooks(name)) == 0 {
@@ -119,9 +130,16 @@ func FilterVeto(name string, allow bool) bool {
 }
 
 func runFilterChain(name string, value any, extra map[string]any) any {
+	return runFilterChainFiltered(name, value, extra, nil)
+}
+
+func runFilterChainFiltered(name string, value any, extra map[string]any, allow func(*App) bool) any {
 	cur := value
 	for _, h := range FilterHooks(name) {
 		if h.App == nil || h.App.Worker == nil || h.App.Worker.Closed() {
+			continue
+		}
+		if allow != nil && !allow(h.App) {
 			continue
 		}
 		h := h
@@ -195,11 +213,11 @@ func RunMiddlewareAfter(req map[string]any) {
 
 // MiddlewareResult http.before 中间件的短路指令
 type MiddlewareResult struct {
-	Abort   bool
-	Status  int
-	Headers map[string]string
-	Body    string
-	JSON    any
+	Abort    bool
+	Status   int
+	Headers  map[string]string
+	Body     string
+	JSON     any
 	Redirect string
 }
 
@@ -225,10 +243,10 @@ func RunMiddlewareBefore(req map[string]any) *MiddlewareResult {
 			continue
 		}
 		res := &MiddlewareResult{
-			Abort:   true,
-			Status:  intOf(m["status"]),
-			Body:    strOf(m["body"]),
-			JSON:    m["json"],
+			Abort:    true,
+			Status:   intOf(m["status"]),
+			Body:     strOf(m["body"]),
+			JSON:     m["json"],
 			Redirect: strOf(m["redirect"]),
 		}
 		if res.Status == 0 {

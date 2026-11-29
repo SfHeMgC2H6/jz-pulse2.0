@@ -5,11 +5,13 @@ package handlers
 import (
 	"database/sql"
 	"fmt"
+	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
+	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	mysql "github.com/go-sql-driver/mysql"
 	_ "modernc.org/sqlite"
 
 	"clearlove/internal/config"
@@ -17,6 +19,32 @@ import (
 	"clearlove/internal/models"
 	"clearlove/internal/util"
 )
+
+// buildMySQLDSN 用官方 Config 构造 DSN，自动转义用户名/密码中的特殊字符，
+// 并设置连接/读写超时，避免安装阶段因网络不可达长期挂起。
+func buildMySQLDSN(host, port, dbname, user, pass, tlsMode string) (string, error) {
+	cfg := mysql.NewConfig()
+	cfg.User = user
+	cfg.Passwd = pass
+	cfg.Net = "tcp"
+	cfg.Addr = net.JoinHostPort(strings.TrimSpace(host), strings.TrimSpace(port))
+	cfg.DBName = dbname
+	cfg.ParseTime = false
+	cfg.Loc = time.UTC
+	cfg.Timeout = 10 * time.Second
+	cfg.ReadTimeout = 30 * time.Second
+	cfg.WriteTimeout = 30 * time.Second
+	cfg.Params = map[string]string{"charset": "utf8mb4"}
+	switch strings.ToLower(strings.TrimSpace(tlsMode)) {
+	case "", "false":
+		// 不启用 TLS
+	case "true", "skip-verify", "preferred":
+		cfg.TLSConfig = strings.ToLower(strings.TrimSpace(tlsMode))
+	default:
+		return "", fmt.Errorf("不支持的 TLS 模式: %s", tlsMode)
+	}
+	return cfg.FormatDSN(), nil
+}
 
 // InstallPage 渲染安装引导页
 func InstallPage(w http.ResponseWriter, r *http.Request) {
@@ -38,6 +66,10 @@ func InstallSubmit(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "管理员用户名至少3位、密码至少6位")
 		return
 	}
+	if len(adminPass) > util.MaxPasswordBytes {
+		fail(w, 400, "管理员密码最长 72 字节")
+		return
+	}
 
 	// 构造 DSN 并测试连接
 	var dsn string
@@ -52,9 +84,19 @@ func InstallSubmit(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "请完整填写 MySQL 连接信息")
 			return
 		}
-		dsn = fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=false&loc=UTC&charset=utf8mb4", user, pass, host, port, name)
+		var err error
+		dsn, err = buildMySQLDSN(host, port, name, user, pass, "preferred")
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
 		db, err := sql.Open("mysql", dsn)
-		if err != nil || db.Ping() != nil {
+		if err != nil {
+			fail(w, 400, "MySQL 连接失败，请检查主机、端口、库名与账号密码")
+			return
+		}
+		if err := db.Ping(); err != nil {
+			db.Close()
 			fail(w, 400, "MySQL 连接失败，请检查主机、端口、库名与账号密码")
 			return
 		}
@@ -96,9 +138,14 @@ func InstallSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 创建超级管理员
+	hash := util.HashPassword(adminPass)
+	if hash == "" {
+		fail(w, 400, "密码处理失败，请更换密码后重试")
+		return
+	}
 	if _, err := database.DB.Exec(
 		"INSERT INTO admins(username,password,role,perms,created_at) VALUES(?,?,?,?,?)",
-		adminUser, util.HashPassword(adminPass), "super", "[]", models.Now()); err != nil {
+		adminUser, hash, "super", "[]", models.Now()); err != nil {
 		fail(w, 500, "管理员创建失败: "+err.Error())
 		return
 	}

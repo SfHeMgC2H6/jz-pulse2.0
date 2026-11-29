@@ -69,9 +69,9 @@ func TestEmbassyPlugin(t *testing.T) {
 	// 简易 ctx 构造器（对齐 buildRequestCtx 的关键字段）
 	mkCtx := func(query, form map[string]string) map[string]any {
 		return map[string]any{
-			"req":     map[string]any{"query": query, "form": form, "json": nil, "ip": "1.2.3.4", "fingerprint": "fp-test"},
-			"params":  map[string]string{},
-			"userId":  int64(0), "adminId": int64(1), "isAdmin": true, "csrf": "test-csrf",
+			"req":    map[string]any{"query": query, "form": form, "json": nil, "ip": "1.2.3.4", "fingerprint": "fp-test"},
+			"params": map[string]string{},
+			"userId": int64(0), "adminId": int64(1), "isAdmin": true, "csrf": "test-csrf",
 		}
 	}
 	call := func(fn string, arg any) (any, error) {

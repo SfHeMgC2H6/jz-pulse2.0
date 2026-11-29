@@ -43,7 +43,7 @@ func Use(next http.Handler) http.Handler {
 		// （theme.css 必须放行，否则主题变量缺失会导致按钮等样式失效）
 		if !config.Cfg.Installed {
 			p := r.URL.Path
-			ok := p == "/install" || p == "/theme.css" || p == "/favicon.svg" ||
+			ok := p == "/install" || p == "/theme.css" || p == "/favicon.svg" || p == "/favicon.ico" ||
 				strings.HasPrefix(p, "/static/") || strings.HasPrefix(p, "/uploads/")
 			if !ok {
 				http.Redirect(w, r, "/install", http.StatusFound)
@@ -105,37 +105,57 @@ func Use(next http.Handler) http.Handler {
 		if fresh {
 			http.SetCookie(w, &http.Cookie{
 				Name: "clv_csrf", Value: token, Path: "/", MaxAge: 86400 * 30,
-				HttpOnly: true, SameSite: http.SameSiteLaxMode,
+				HttpOnly: true, Secure: util.IsHTTPS(r), SameSite: http.SameSiteLaxMode,
 			})
+		}
+		// 服务端签发签名指纹 Cookie，匿名点赞/封禁优先使用它，
+		// 客户端 X-Fingerprint 只作为旧客户端兼容回退。
+		if config.Cfg.Secret != "" {
+			if fp := util.FingerprintOf(r); !strings.HasPrefix(fp, "s:") {
+				if v := util.NewSignedFingerprint(); v != "" {
+					http.SetCookie(w, &http.Cookie{
+						Name: util.FingerprintCookie, Value: v, Path: "/", MaxAge: 86400 * 365,
+						HttpOnly: true, Secure: util.IsHTTPS(r), SameSite: http.SameSiteLaxMode,
+					})
+				}
+			}
 		}
 		r = r.WithContext(context.WithValue(r.Context(), csrfKey, token))
 
-		// 写操作校验
+		// 写操作校验（安装向导同样必须校验，否则未安装实例可被跨站接管）
 		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
-			if config.Cfg.Installed && !exemptCSRF(r) {
+			if !exemptCSRF(r) {
 				v := r.Header.Get("X-CSRF-Token")
 				if v == "" {
-					// 兼容 multipart：完整解析后读取表单值
-					ct := r.Header.Get("Content-Type")
+					// 兼容无 JS 的普通表单（含 multipart）：解析前先用 MaxBytesReader
+					// 设定硬上限，避免在校验前无限制写临时文件。
+					ct := strings.ToLower(r.Header.Get("Content-Type"))
 					if strings.HasPrefix(ct, "multipart/form-data") {
-						_ = r.ParseMultipartForm(32 << 20)
+						r.Body = http.MaxBytesReader(w, r.Body, multipartCSRFLimit(r.URL.Path))
+						if err := r.ParseMultipartForm(8 << 20); err != nil {
+							http.Error(w, "CSRF 校验失败或上传内容过大，请刷新页面重试", http.StatusForbidden)
+							return
+						}
 					} else {
+						r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 						_ = r.ParseForm()
 					}
 					v = r.PostFormValue("_csrf")
 				}
-				if v != token {
+				if v == "" || v != token {
 					http.Error(w, "CSRF 校验失败，请刷新页面重试", http.StatusForbidden)
 					return
 				}
 			}
-			// 封禁检查（发帖/评论/API发帖）
+			// 封禁检查（所有内容写入入口）
 			p := r.URL.Path
-			if p == "/compose" || p == "/api/v1/posts" || p == "/api/v1/comments" {
-				if isBanned(util.ClientIP(r)) {
-					http.Error(w, "您的网络环境已被封禁，无法发布内容", http.StatusForbidden)
-					return
-				}
+			bannedPath := p == "/compose" || p == "/chat/send" || p == "/food/new" ||
+				p == "/profile/avatar" || p == "/api/v1/posts" || p == "/api/v1/upload" ||
+				p == "/api/v1/comments" || p == "/api/v1/reports" ||
+				(strings.HasPrefix(p, "/api/food/") && strings.HasSuffix(p, "/rate"))
+			if bannedPath && isBanned(util.ClientIP(r)) {
+				http.Error(w, "您的网络环境已被封禁，无法发布内容", http.StatusForbidden)
+				return
 			}
 		}
 
@@ -210,10 +230,33 @@ func (s *statusWriter) Flush() {
 	}
 }
 
+// Unwrap 让 http.ResponseController 能取到底层 ResponseWriter
+// （WebSocket/Flush/Hijack 等能力透传）。
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// multipartCSRFLimit 为无请求头的 multipart 表单设置按路由的硬上限，
+// 与各处理器自身的上传限制保持一致，避免解析阶段被超大请求耗尽磁盘。
+func multipartCSRFLimit(path string) int64 {
+	switch {
+	case path == "/compose":
+		return 360 << 20 // 15×10MB 图片 + 3×70MB 视频
+	case path == "/admin/plugins/upload", path == "/admin/theme/upload":
+		return 55 << 20
+	case path == "/admin/migrate/start":
+		return 210 << 20
+	case path == "/admin/plugins/config", path == "/admin/background/upload":
+		return 32 << 20
+	case path == "/food/new", path == "/chat/send":
+		return 12 << 20
+	default:
+		return 24 << 20
+	}
+}
+
 // exemptCSRF API Key 请求（第三方客户端）无需 CSRF
 func exemptCSRF(r *http.Request) bool {
 	k := r.Header.Get("X-API-Key")
-	if k == "" {
+	if k == "" || database.DB == nil {
 		return false
 	}
 	var n int64

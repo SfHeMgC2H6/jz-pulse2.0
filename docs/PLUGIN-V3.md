@@ -546,7 +546,8 @@ clv.json.encode(v) / decode(s)
 |---|---|
 | `db` | `clv.db.*`（仅插件表可写） |
 | `db.admin` | 可写内核表（危险，需管理员二次确认） |
-| `settings.read` / `settings.write` | `clv.setting.get` / `set` |
+| `settings.read` / `settings.write` | `clv.setting.get` / `set`；`settings.read` 默认**不会**返回 `smtp_pass`、`ai_key` 等密钥，读取密钥需额外声明 `settings.secret` |
+| `settings.secret` | 允许 `clv.setting.get` / `all` 读取敏感设置项（SMTP 密码、AI Key 等） |
 | `site.read` | `clv.post.*` / `clv.comment.*` / `clv.user.*`（只读） |
 | `site.write` | 同上 + 写操作 |
 | `net` | `clv.http.request`（默认拒绝内网地址） |
@@ -872,7 +873,7 @@ clv.http.request · clv.cache.{get,set,del} · clv.crypto.{bcrypt,verify,hmacSha
 clv.mail.send · clv.media.{saveImage,saveVideo}
 ```
 
-权限取值：`db` / `db.admin` / `settings.read` / `settings.write` / `site.read` / `site.write` / `net` / `net.local` / `media.write` / `mail` / `cache` / `log`。
+权限取值：`db` / `db.admin` / `settings.read` / `settings.write` / `settings.secret` / `site.read` / `site.write` / `net` / `net.local` / `media.write` / `mail` / `cache` / `log`。
 
 **内置应用型插件示例**
 

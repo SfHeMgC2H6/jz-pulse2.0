@@ -6,6 +6,7 @@ package plugin
 import (
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/dop251/goja"
 
@@ -77,6 +78,22 @@ func (rt *jsRuntime) needDB() error {
 
 // ---------- setting ----------
 
+// sensitiveSettingKeys 含站点密钥/供应链地址，只有 settings.write 或 db.admin 才可读取。
+var sensitiveSettingKeys = map[string]bool{
+	"smtp_host": true, "smtp_port": true, "smtp_user": true, "smtp_pass": true, "smtp_from": true,
+	"ai_base": true, "ai_key": true, "ai_model": true,
+	"update_url": true, "cloud_api": true, "enabled_plugins": true, "admin_nicknames": true,
+}
+
+func (rt *jsRuntime) canReadSensitiveSettings() bool {
+	if rt.app == nil || rt.app.Plugin == nil {
+		return false
+	}
+	return rt.app.Plugin.HasPermission("settings.secret") ||
+		rt.app.Plugin.HasPermission("settings.write") ||
+		rt.app.Plugin.HasPermission("db.admin")
+}
+
 func (rt *jsRuntime) settingGet(call goja.FunctionCall) (any, error) {
 	if err := rt.requirePerm("settings.read"); err != nil {
 		return nil, err
@@ -85,7 +102,11 @@ func (rt *jsRuntime) settingGet(call goja.FunctionCall) (any, error) {
 	if len(args) == 0 {
 		return nil, errors.New("clv.setting.get(key) 需要一个参数")
 	}
-	return models.GetSetting(strOf(args[0])), nil
+	key := strOf(args[0])
+	if sensitiveSettingKeys[key] && !rt.canReadSensitiveSettings() {
+		return nil, errors.New("该设置项包含站点密钥，插件需声明 settings.write 权限才能读取")
+	}
+	return models.GetSetting(key), nil
 }
 
 func (rt *jsRuntime) settingSet(call goja.FunctionCall) (any, error) {
@@ -112,7 +133,11 @@ func (rt *jsRuntime) settingAll(call goja.FunctionCall) (any, error) {
 	}
 	out := make(map[string]string, len(rows))
 	for _, r := range rows {
-		out[strOf(r["k"])] = strOf(r["v"])
+		key := strOf(r["k"])
+		if sensitiveSettingKeys[key] && !rt.canReadSensitiveSettings() {
+			continue
+		}
+		out[key] = strOf(r["v"])
 	}
 	return out, nil
 }
@@ -203,7 +228,9 @@ func (rt *jsRuntime) postCreate(call goja.FunctionCall) (any, error) {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	Notify("post_created", map[string]any{"post_id": id, "nickname": nickname, "content": content})
+	// Emit 同时覆盖声明式 Webhook 与应用型 clv.on 订阅者
+	Emit("post_created", map[string]any{"post_id": id, "nickname": nickname, "content": content})
+	models.AddEvent("post", 0, 0, id, 0)
 	postnotify.NewPost(id, 0, nickname, content)
 	return map[string]any{"id": id}, nil
 }
@@ -241,10 +268,26 @@ func (rt *jsRuntime) postRemove(call goja.FunctionCall) (any, error) {
 		return nil, errors.New("clv.post.remove(id) 需要一个参数")
 	}
 	id := int64(intOf(args[0]))
-	for _, t := range []string{"comments", "medias", "likes", "reports"} {
+	if id <= 0 {
+		return nil, errors.New("帖子 ID 无效")
+	}
+	// 先清理磁盘媒体，避免只删库导致孤儿文件
+	if rows, err := database.DB.Query("SELECT IFNULL(path,'') FROM medias WHERE post_id=?", id); err == nil {
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) == nil && p != "" {
+				util.RemoveUpload(p)
+			}
+		}
+		rows.Close()
+	}
+	for _, t := range []string{"comments", "medias", "likes", "reports", "coin_tips"} {
 		_, _ = database.DB.Exec("DELETE FROM "+t+" WHERE post_id=?", id)
 	}
 	_, err := database.DB.Exec("DELETE FROM posts WHERE id=?", id)
+	if err == nil {
+		Emit("post_deleted", map[string]any{"post_id": id})
+	}
 	return nil, err
 }
 
@@ -311,9 +354,14 @@ func (rt *jsRuntime) commentCreate(call goja.FunctionCall) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, _ = database.DB.Exec("UPDATE posts SET comment_count=comment_count+1 WHERE id=?", postID)
+	_, _ = database.DB.Exec(
+		"UPDATE posts SET comment_count=(SELECT COUNT(1) FROM comments WHERE post_id=? AND status=1) WHERE id=?",
+		postID, postID)
 	id, _ := res.LastInsertId()
-	Notify("comment_created", map[string]any{"post_id": postID, "content": content})
+	Emit("comment_created", map[string]any{"post_id": postID, "content": content})
+	if owner := models.QueryInt("SELECT user_id FROM posts WHERE id=?", postID); owner > 0 {
+		models.AddEvent("comment", 0, owner, postID, id)
+	}
 	return map[string]any{"id": id}, nil
 }
 
@@ -328,7 +376,19 @@ func (rt *jsRuntime) commentRemove(call goja.FunctionCall) (any, error) {
 	if len(args) == 0 {
 		return nil, errors.New("clv.comment.remove(id) 需要一个参数")
 	}
-	_, err := database.DB.Exec("DELETE FROM comments WHERE id=?", int64(intOf(args[0])))
+	cid := int64(intOf(args[0]))
+	if cid <= 0 {
+		return nil, errors.New("评论 ID 无效")
+	}
+	var postID int64
+	_ = database.DB.QueryRow("SELECT post_id FROM comments WHERE id=?", cid).Scan(&postID)
+	_, err := database.DB.Exec("DELETE FROM comments WHERE id=?", cid)
+	if err == nil && postID > 0 {
+		// 重算可见评论数，避免计数漂移
+		_, _ = database.DB.Exec(
+			"UPDATE posts SET comment_count=(SELECT COUNT(1) FROM comments WHERE post_id=? AND status=1) WHERE id=?",
+			postID, postID)
+	}
 	return nil, err
 }
 
@@ -408,7 +468,9 @@ func (rt *jsRuntime) statsToday(call goja.FunctionCall) (any, error) {
 	if err := rt.needDB(); err != nil {
 		return nil, err
 	}
-	today := models.Now()[:10] + "T00:00:00Z"
+	nowLocal := time.Now()
+	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, nowLocal.Location()).
+		UTC().Format(time.RFC3339)
 	return map[string]any{
 		"posts":    models.QueryInt("SELECT COUNT(1) FROM posts WHERE created_at >= ?", today),
 		"comments": models.QueryInt("SELECT COUNT(1) FROM comments WHERE created_at >= ?", today),

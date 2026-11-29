@@ -176,7 +176,7 @@ B 型插件的每一项能力都要在清单里**声明权限**，运行时逐�
 |---|---|
 | `db` | 数据能力：`clv.db.*`、`clv.table`（写操作仅限本插件表） |
 | `db.admin` | 放开全库写（内核表也可写，谨慎） |
-| `settings.read` | 读站点设置（`clv.setting.get/all`） |
+| `settings.read` | 读站点普通设置（`clv.setting.get/all`）；敏感密钥需额外声明 `settings.secret` |
 | `settings.write` | 写站点设置（`clv.setting.set`） |
 | `site.read` | 读帖子 / 评论 / 用户 / 统计（`clv.post.list/get`、`clv.user.*`、`clv.stats.*`） |
 | `site.write` | 写站点内容（发帖 / 改帖 / 删帖 / 评论） |

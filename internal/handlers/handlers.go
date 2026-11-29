@@ -23,8 +23,12 @@ import (
 	"clearlove/internal/util"
 )
 
-// Tmpl 全局模板集（layout.html / admin_layout.html 为布局，其余为页面片段）
-var Tmpl *template.Template
+// Tmpl 全局模板集（layout.html / admin_layout.html 为布局，其余为页面片段）。
+// 读写在 tmplMu 保护下进行：渲染期间不允许重建模板。
+var (
+	Tmpl   *template.Template
+	tmplMu sync.RWMutex
+)
 
 // tmplFuncs 模板函数表（插件模板渲染复用同一套函数）
 var tmplFuncs template.FuncMap
@@ -99,7 +103,9 @@ func RebuildTemplates() {
 	if !hasWebTemplates {
 		return
 	}
-	Tmpl = template.Must(template.New("clv").Funcs(tmplFuncs).ParseFS(webTemplatesFS, "web/templates/*.html"))
+	// 先在局部变量中完成全部解析，最后一次性替换全局指针：
+	// 若边执行边解析同一个 *template.Template，并发请求会触发数据竞争。
+	tmpl := template.Must(template.New("clv").Funcs(tmplFuncs).ParseFS(webTemplatesFS, "web/templates/*.html"))
 	for _, dir := range plugin.EnabledTemplateDirs() {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -115,12 +121,15 @@ func RebuildTemplates() {
 		if !hasHTML {
 			continue
 		}
-		if _, err := Tmpl.ParseFS(os.DirFS(dir), "*.html"); err != nil {
+		if _, err := tmpl.ParseFS(os.DirFS(dir), "*.html"); err != nil {
 			util.Log("warn", "插件模板覆盖失败 %s: %v", dir, err)
 			continue
 		}
 		util.Log("info", "已应用插件模板覆盖: %s", dir)
 	}
+	tmplMu.Lock()
+	Tmpl = tmpl
+	tmplMu.Unlock()
 }
 
 // ReloadTemplates 插件启停后刷新模板（含覆盖），供 handlers 内部调用
@@ -135,7 +144,11 @@ func Render(w http.ResponseWriter, r *http.Request, layout, page string, data ma
 	data["csrf"] = middleware.CSRFToken(r)
 	data["clvVersion"] = config.Version
 	data["site"] = models.GetSetting("site_name")
-	data["bg"] = models.GetSetting("theme_bg")
+	bg := models.GetSetting("theme_bg")
+	if !safeBackgroundURL(bg) {
+		bg = ""
+	}
+	data["bg"] = bg
 	data["donate"] = models.GetSetting("donate_img")
 	data["androidWeb"] = isAndroidWeb(r) && page != "pg_install"
 	data["androidDownload"] = isAndroidClient(r) && page != "pg_install"
@@ -190,6 +203,13 @@ func Render(w http.ResponseWriter, r *http.Request, layout, page string, data ma
 	data["detail_after"] = template.HTML(plugin.SlotHTML("post.detail.after", slotData))
 	data["plugin_menus"] = plugin.AdminMenus()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// 持读锁执行渲染：重建模板会等待本次渲染结束，避免执行中被 ParseFS 修改。
+	tmplMu.RLock()
+	defer tmplMu.RUnlock()
+	if Tmpl == nil {
+		http.Error(w, "模板未初始化", http.StatusInternalServerError)
+		return
+	}
 	if err := Tmpl.ExecuteTemplate(w, layout, data); err != nil {
 		util.Log("error", "模板渲染失败 %s: %v", page, err)
 	}
@@ -280,18 +300,54 @@ func shouldCheckDailyCoin(uid int64) bool {
 	return true
 }
 
+// setSessionCookie 写入带角色与版本号的签名会话 Cookie。
+// HTTPS（含可信代理终止 TLS）时自动加 Secure。
+func setSessionCookie(w http.ResponseWriter, r *http.Request, name string, uid int64, role string, ver int64, dur time.Duration) {
+	value := util.SignSessionRoleVersion(uid, role, ver, dur)
+	if value == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: name, Value: value, Path: "/", MaxAge: int(dur / time.Second),
+		HttpOnly: true, Secure: util.IsHTTPS(r), SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// clearSessionCookie 清除会话 Cookie。
+func clearSessionCookie(w http.ResponseWriter, r *http.Request, name string) {
+	http.SetCookie(w, &http.Cookie{
+		Name: name, Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: true, Secure: util.IsHTTPS(r), SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// rotateCSRFCookie 登录/改密后轮换 CSRF 令牌，防止令牌固定。
+func rotateCSRFCookie(w http.ResponseWriter, r *http.Request) {
+	token := util.RandomHex(16)
+	http.SetCookie(w, &http.Cookie{
+		Name: "clv_csrf", Value: token, Path: "/", MaxAge: 86400 * 30,
+		HttpOnly: true, Secure: util.IsHTTPS(r), SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// noStore 认证/后台页面禁止缓存，避免含密钥或会话信息的页面被中间缓存保留。
+func noStore(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store, private")
+	w.Header().Set("Pragma", "no-cache")
+}
+
 // CurrentUser 从签名 Cookie 解析当前登录用户
 func CurrentUser(r *http.Request) *models.User {
 	c, err := r.Cookie("clv_user")
 	if err != nil {
 		return nil
 	}
-	uid, ok := util.VerifySession(c.Value)
-	if !ok {
+	uid, ver, ok := util.VerifySessionRoleVersion(c.Value, util.SessionRoleUser)
+	if !ok || uid <= 0 {
 		return nil
 	}
 	u := models.GetUserByID(uid)
-	if u == nil || u.Status != 1 {
+	if u == nil || u.Status != 1 || u.SessionVersion != ver {
 		return nil
 	}
 	// 每日自动 +1 硬币；多天未访问时在本次访问补齐。
@@ -304,17 +360,21 @@ func CurrentUser(r *http.Request) *models.User {
 	return u
 }
 
-// CurrentAdmin 从签名 Cookie 解析当前管理员
+// CurrentAdmin 从签名 Cookie 解析当前管理员（与用户会话角色/密钥完全隔离）
 func CurrentAdmin(r *http.Request) *models.Admin {
 	c, err := r.Cookie("clv_admin")
 	if err != nil {
 		return nil
 	}
-	aid, ok := util.VerifySession(c.Value)
-	if !ok {
+	aid, ver, ok := util.VerifySessionRoleVersion(c.Value, util.SessionRoleAdmin)
+	if !ok || aid <= 0 {
 		return nil
 	}
-	return models.GetAdminByID(aid)
+	a := models.GetAdminByID(aid)
+	if a == nil || a.SessionVersion != ver {
+		return nil
+	}
+	return a
 }
 
 // requireAdmin 后台权限门禁：未登录跳登录页，权限不足返回 403
@@ -328,5 +388,6 @@ func requireAdmin(w http.ResponseWriter, r *http.Request, perm string) *models.A
 		http.Error(w, "没有操作权限", http.StatusForbidden)
 		return nil
 	}
+	noStore(w)
 	return a
 }

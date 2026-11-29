@@ -14,9 +14,9 @@ type stubView struct{ uid, aid int64 }
 func (s stubView) RenderTemplate(fsys fs.FS, name string, data any) (string, error) {
 	return "<rendered:" + name + ">", nil
 }
-func (s stubView) CSRF(r *http.Request) string          { return "tok" }
-func (s stubView) UserID(r *http.Request) int64         { return s.uid }
-func (s stubView) AdminID(r *http.Request) int64        { return s.aid }
+func (s stubView) CSRF(r *http.Request) string              { return "tok" }
+func (s stubView) UserID(r *http.Request) int64             { return s.uid }
+func (s stubView) AdminID(r *http.Request) int64            { return s.aid }
 func (s stubView) AdminPerm(r *http.Request, p string) bool { return true }
 
 // TestAppRouter 覆盖插件路由分发：鉴权、返回值约定、后台页面

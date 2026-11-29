@@ -90,13 +90,17 @@ func applySelfUpdate(w http.ResponseWriter, r *http.Request, a *models.Admin) {
 		fail(w, http.StatusBadGateway, "更新接口未提供版本号")
 		return
 	}
-	if info.Version <= config.Version {
+	if compareVersions(info.Version, config.Version) <= 0 {
 		fail(w, http.StatusBadRequest, "当前已是最新版本（云端 "+info.Version+"）")
 		return
 	}
 	dlURL, wantSum := linuxAMD64Package(info)
 	if dlURL == "" {
 		fail(w, http.StatusBadGateway, "更新接口未提供 linux-amd64 下载地址")
+		return
+	}
+	if err := util.SecureRemoteURL(dlURL); err != nil {
+		fail(w, http.StatusBadGateway, "更新下载地址不安全："+err.Error())
 		return
 	}
 	wantSum = strings.ToLower(strings.TrimSpace(wantSum))
@@ -119,7 +123,15 @@ func applySelfUpdate(w http.ResponseWriter, r *http.Request, a *models.Admin) {
 	tmpName := tmp.Name()
 	cleanup := func() { _ = tmp.Close(); _ = os.Remove(tmpName) }
 
-	client := &http.Client{Timeout: 10 * time.Minute}
+	client := &http.Client{
+		Timeout: 10 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if err := util.SecureRemoteURL(req.URL.String()); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
 	resp, err := client.Get(dlURL)
 	if err != nil {
 		cleanup()
@@ -210,7 +222,18 @@ func fetchUpdateInfo() (*updateInfo, error) {
 	if url == "" {
 		return nil, errors.New("未配置更新接口地址（网站设置 → 更新接口地址）")
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	if err := util.SecureRemoteURL(url); err != nil {
+		return nil, errors.New("更新接口地址不安全：" + err.Error())
+	}
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if err := util.SecureRemoteURL(req.URL.String()); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
 	resp, err := client.Get(url)
 	if err != nil {
 		return nil, errors.New("无法连接更新服务器")

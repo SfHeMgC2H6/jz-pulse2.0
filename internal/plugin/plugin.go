@@ -24,12 +24,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"clearlove/internal/config"
+	"clearlove/internal/database"
 	"clearlove/internal/models"
 	"clearlove/internal/util"
 )
@@ -67,7 +69,7 @@ type HookDef struct {
 //   - 应用型（kind=app）：能力来自 main.js 中的 clv.* 运行时注册
 type Plugin struct {
 	Kind        string        `json:"kind"`        // "" / declarative = 声明式；app = 应用型
-	Name        string        `json:"name"`        // 插件名（同时作为安装目录名）
+	Name        string        `json:"name"`        // 插件展示名（也是启用列表/配置键）
 	Slug        string        `json:"slug"`        // URL / 表名安全标识，缺省由 Name 归一化
 	Version     string        `json:"version"`     // 版本号，展示用
 	Author      string        `json:"author"`      // 作者
@@ -77,6 +79,10 @@ type Plugin struct {
 	Permissions []string      `json:"permissions"` // 应用型能力白名单（必须在清单中声明）
 	Config      []ConfigField `json:"config"`      // 配置项声明（两种形态都支持）
 	Hooks       []HookDef     `json:"hooks"`       // 声明式钩子（应用型可不写）
+
+	// Dir 是插件在 data/plugins 下的真实目录名（由扫描磁盘填充，不来自清单）。
+	// 所有文件系统操作必须使用 Dir；Name 仅用于展示与配置键。
+	Dir string `json:"-"`
 }
 
 // Meta 插件目录信息（管理页展示）
@@ -186,7 +192,15 @@ func Load() map[string]*Plugin {
 		}
 		var p Plugin
 		if json.Unmarshal(b, &p) == nil && p.Name != "" {
+			if _, ok := util.SafePathSegment(e.Name()); !ok {
+				util.Log("warn", "跳过非法插件目录: %q", e.Name())
+				continue
+			}
+			p.Dir = e.Name()
 			loadHookFiles(&p, filepath.Join(dir(), e.Name()))
+			if old, exists := out[p.Name]; exists {
+				util.Log("warn", "插件展示名重复: %q（目录 %s 与 %s），请重命名其中一个", p.Name, old.Dir, p.Dir)
+			}
 			out[p.Name] = &p
 		}
 	}
@@ -243,16 +257,31 @@ func saveEnabled(set map[string]bool) {
 	_ = models.SetSetting("enabled_plugins", string(b))
 }
 
+// sortedPluginList 按展示名排序，保证钩子执行顺序与后台列表跨重启稳定。
+func sortedPluginList(m map[string]*Plugin) []*Plugin {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]*Plugin, 0, len(names))
+	for _, name := range names {
+		out = append(out, m[name])
+	}
+	return out
+}
+
 // List 管理页用：全部插件、启用状态、形态与运行状态
 func List() []Meta {
 	enabled := enabledSet()
 	var out []Meta
-	for name, p := range Load() {
+	for _, p := range sortedPluginList(Load()) {
 		m := Meta{Plugin: *p, Enabled: enabled[p.Name], Warn: p.checkCompat()}
+		// 统一填充规范化 slug（Meta.Slug 遮蔽了内嵌 Plugin.Slug，必须显式赋值）
+		m.Slug = p.SlugOf()
 		if p.IsApp() {
 			m.App = true
-			m.Slug = p.SlugOf()
-			m.Running = GetApp(filepath.Base(name)) != nil
+			m.Running = GetApp(p.Dir) != nil
 		}
 		out = append(out, m)
 	}
@@ -273,8 +302,8 @@ func GetConfig(p *Plugin) map[string]string {
 		if f.Key == "" {
 			continue
 		}
-		v := models.GetSetting(configKey(p.Name, f.Key))
-		if v == "" {
+		v, ok := models.GetSettingOK(configKey(p.Name, f.Key))
+		if !ok {
 			v = f.Default
 		}
 		out[f.Key] = v
@@ -450,77 +479,371 @@ func NicknameBadges(nickname string) []string {
 	return out
 }
 
-// Install 从上传的 zip 安装插件（zip 内应包含 plugin.json）
+const (
+	maxPluginFiles        = 2000
+	maxPluginUncompressed = 100 << 20
+	maxPluginFileSize     = 25 << 20
+)
+
+// pathWithin 判断 target 是否位于 base 目录内（同目录本身返回 false）。
+func pathWithin(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// Install 从上传的 zip 安装插件（zip 内应包含 plugin.json）。
+// 安全策略：
+//   - 目录名由 slug 归一化或已有同名插件目录决定，绝不使用清单中的任意路径；
+//   - 先解压到同盘临时目录，校验/限制大小后再原子替换，避免半成品覆盖旧版本；
+//   - 保留 .clv-installed 标记，确保 onInstall 只在首次安装时执行。
 func Install(filename string, data []byte) error {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return fmt.Errorf("无效的 zip 包: %w", err)
 	}
-	// 先定位 plugin.json 确定插件名
-	var manifest []byte
+	// 定位最浅层的 plugin.json（支持根目录或单层目录压缩）
+	var manifestFile *zip.File
+	manifestPath := ""
 	for _, f := range zr.File {
-		base := filepath.Base(f.Name)
-		if base == "plugin.json" {
-			rc, err := f.Open()
-			if err != nil {
-				return err
-			}
-			manifest, _ = io.ReadAll(io.LimitReader(rc, 1<<20))
-			rc.Close()
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		clean := pathClean(f.Name)
+		if clean == "" || strings.HasPrefix(clean, "..") || strings.HasPrefix(clean, "/") {
+			continue
+		}
+		if pathBase(clean) != "plugin.json" {
+			continue
+		}
+		if manifestPath == "" || strings.Count(clean, "/") < strings.Count(manifestPath, "/") {
+			manifestFile, manifestPath = f, clean
+		}
+	}
+	if manifestFile == nil {
+		return fmt.Errorf("压缩包中未找到 plugin.json")
+	}
+	rc, err := manifestFile.Open()
+	if err != nil {
+		return err
+	}
+	manifest, _ := io.ReadAll(io.LimitReader(rc, 1<<20))
+	rc.Close()
+	var p Plugin
+	if err := unmarshalPlugin(manifest, &p); err != nil {
+		return err
+	}
+	p.Name = strings.TrimSpace(p.Name)
+	if len([]rune(p.Name)) > 60 || strings.ContainsAny(p.Name, "\x00\r\n") {
+		return fmt.Errorf("插件名称不合法")
+	}
+	slug := p.SlugOf()
+	rootPrefix := pathDir(manifestPath)
+
+	// 目标目录：同名插件升级时沿用其现有目录；否则使用安全 slug。
+	targetName := slug
+	existing := Load()
+	for _, old := range existing {
+		if old.Name == p.Name {
+			targetName = old.Dir
 			break
 		}
 	}
-	if manifest == nil {
-		return fmt.Errorf("压缩包中未找到 plugin.json")
+	if _, ok := util.SafePathSegment(targetName); !ok || targetName == "" {
+		return fmt.Errorf("插件目录名不合法: %q", targetName)
 	}
-	var p Plugin
-	if err := json.Unmarshal(manifest, &p); err != nil || p.Name == "" {
-		return fmt.Errorf("plugin.json 解析失败（需包含 name 字段）")
+	for _, old := range existing {
+		if old.Name != p.Name && (old.Dir == targetName || old.SlugOf() == slug) {
+			return fmt.Errorf("插件标识 %q 已被插件「%s」占用，请修改 slug", slug, old.Name)
+		}
 	}
-	// 防目录穿越：仅接受安全的相对路径
-	target := filepath.Join(dir(), filepath.Base(p.Name))
-	if err := os.MkdirAll(target, 0o755); err != nil {
+
+	rootDir := dir()
+	target := filepath.Join(rootDir, targetName)
+	if !pathWithin(rootDir, target) {
+		return fmt.Errorf("插件安装路径越界")
+	}
+	if err := os.MkdirAll(rootDir, 0o700); err != nil {
 		return err
 	}
+	staging, err := os.MkdirTemp(rootDir, ".install-")
+	if err != nil {
+		return err
+	}
+	moved := false
+	defer func() {
+		if !moved {
+			_ = os.RemoveAll(staging)
+		}
+	}()
+
+	files, total, actualTotal := 0, int64(0), int64(0)
 	for _, f := range zr.File {
-		name := filepath.Clean(f.Name)
-		if strings.HasPrefix(name, "..") || filepath.IsAbs(name) {
+		clean := pathClean(f.Name)
+		if clean == "" || clean == "." || strings.HasPrefix(clean, "..") || strings.HasPrefix(clean, "/") {
 			continue
 		}
-		dst := filepath.Join(target, name)
+		if rootPrefix != "" {
+			if clean == rootPrefix {
+				continue
+			}
+			if !strings.HasPrefix(clean, rootPrefix+"/") {
+				continue // 压缩包中与插件根目录无关的文件
+			}
+			clean = strings.TrimPrefix(clean, rootPrefix+"/")
+		}
+		if clean == "" {
+			continue
+		}
+		// 拒绝符号链接等特殊文件
+		if f.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		dst := filepath.Join(staging, filepath.FromSlash(clean))
+		if !pathWithin(staging, dst) && dst != staging {
+			continue
+		}
 		if f.FileInfo().IsDir() {
 			_ = os.MkdirAll(dst, 0o755)
 			continue
 		}
+		files++
+		if files > maxPluginFiles {
+			return fmt.Errorf("压缩包文件数量超过上限（%d）", maxPluginFiles)
+		}
+		if f.UncompressedSize64 > uint64(maxPluginFileSize) {
+			return fmt.Errorf("插件内文件 %s 超过 25MB 上限", clean)
+		}
+		total += int64(f.UncompressedSize64)
+		if total > maxPluginUncompressed {
+			return fmt.Errorf("插件解压后总大小超过上限（100MB）")
+		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
-		rc, err := f.Open()
+		src, err := f.Open()
 		if err != nil {
 			return err
 		}
-		out, err := os.Create(dst)
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
-			rc.Close()
+			src.Close()
 			return err
 		}
-		_, _ = io.Copy(out, io.LimitReader(rc, 50<<20))
+		written, copyErr := io.Copy(out, io.LimitReader(src, maxPluginFileSize+1))
 		out.Close()
-		rc.Close()
+		src.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if written > maxPluginFileSize {
+			return fmt.Errorf("插件内文件 %s 超过 25MB 上限", clean)
+		}
+		// 不信任压缩包声明的 UncompressedSize64，按实际写入字节数再设总上限。
+		actualTotal += written
+		if actualTotal > maxPluginUncompressed {
+			return fmt.Errorf("插件解压后总大小超过上限（100MB）")
+		}
+	}
+	if files == 0 {
+		return fmt.Errorf("压缩包中没有可安装的文件")
+	}
+
+	// 升级时保留安装标记（onInstall 语义：仅首次执行）
+	if marker, err := os.ReadFile(filepath.Join(target, ".clv-installed")); err == nil {
+		_ = os.WriteFile(filepath.Join(staging, ".clv-installed"), marker, 0o600)
+	}
+
+	// 原子替换：旧目录先改名备份，失败可回滚。
+	backup := ""
+	if _, err := os.Stat(target); err == nil {
+		backup = target + ".old-" + util.RandomHex(4)
+		if err := os.Rename(target, backup); err != nil {
+			return fmt.Errorf("替换旧插件失败: %w", err)
+		}
+	}
+	if err := os.Rename(staging, target); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, target)
+		}
+		return fmt.Errorf("安装插件失败: %w", err)
+	}
+	moved = true
+	if backup != "" {
+		_ = os.RemoveAll(backup)
 	}
 	InvalidatePluginCache()
 	return nil
 }
 
-// Remove 卸载插件（目录删除并从启用列表移除）
-func Remove(name string) error {
-	_ = os.RemoveAll(filepath.Join(dir(), filepath.Base(name)))
-	set := enabledSet()
-	delete(set, name)
-	saveEnabled(set)
+// pathClean/pathBase/pathDir 统一使用正斜杠处理 zip 内路径（Windows 打包也可能用 \）。
+func pathClean(name string) string {
+	name = strings.ReplaceAll(name, "\\", "/")
+	var out []string
+	for _, part := range strings.Split(name, "/") {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			return ".."
+		default:
+			out = append(out, part)
+		}
+	}
+	return strings.Join(out, "/")
+}
+
+func pathBase(name string) string {
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		return name[i+1:]
+	}
+	return name
+}
+
+func pathDir(name string) string {
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		return name[:i]
+	}
+	return ""
+}
+
+// Find 按目录名、展示名或 slug 查找已安装插件（导出给 handlers 使用）。
+func Find(name string) *Plugin { return resolvePlugin(name) }
+
+// resolvePlugin 按目录名、展示名或 slug 查找已安装插件。
+func resolvePlugin(name string) *Plugin {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	for _, p := range Load() {
+		if p.Dir == name || p.Name == name || p.SlugOf() == name {
+			return p
+		}
+	}
+	return nil
+}
+
+// Remove 卸载插件目录并从启用列表移除，保留插件数据。
+func Remove(name string) error { return RemoveWithData(name, false) }
+
+// RemoveWithData 卸载插件。withData=true 时同时清理插件数据表、配置与日志。
+func RemoveWithData(name string, withData bool) error {
+	p := resolvePlugin(name)
+	if p == nil {
+		return fmt.Errorf("插件不存在: %s", name)
+	}
+	dirName, ok := util.SafePathSegment(p.Dir)
+	if !ok {
+		return fmt.Errorf("插件目录名不合法: %q", p.Dir)
+	}
+	rootDir := dir()
+	target := filepath.Join(rootDir, dirName)
+	if !pathWithin(rootDir, target) {
+		return fmt.Errorf("插件路径越界")
+	}
+	UnloadApp(dirName)
+	SetEnabled(p.Name, false)
+	if withData {
+		dropPluginData(p)
+	}
+	if err := os.RemoveAll(target); err != nil {
+		return err
+	}
 	InvalidatePluginCache()
 	return nil
 }
+
+// tableOwnedBy 判断 table 是否属于 own 前缀，且不属于更长的嵌套插件前缀。
+func tableOwnedBy(own string, longer []string, table string) bool {
+	t := strings.ToLower(strings.TrimSpace(table))
+	own = strings.ToLower(own)
+	if own == "" || !strings.HasPrefix(t, own) {
+		return false
+	}
+	for _, l := range longer {
+		if l = strings.ToLower(l); l != "" && strings.HasPrefix(t, l) {
+			return false
+		}
+	}
+	return true
+}
+
+// dropPluginData 清理插件建的表、settings 配置、日志与上传素材。
+func dropPluginData(p *Plugin) {
+	if database.DB == nil || p == nil {
+		return
+	}
+	prefix := strings.ToLower(p.TablePrefix())
+	var longer []string
+	for _, other := range Load() {
+		if other.Name == p.Name {
+			continue
+		}
+		op := strings.ToLower(other.TablePrefix())
+		if op != prefix && strings.HasPrefix(op, prefix) {
+			longer = append(longer, op)
+		}
+	}
+	var tables []string
+	if database.Driver == "mysql" {
+		if rows, err := database.DB.Query("SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()"); err == nil {
+			for rows.Next() {
+				var name string
+				if rows.Scan(&name) == nil {
+					tables = append(tables, name)
+				}
+			}
+			rows.Close()
+		}
+	} else {
+		if rows, err := database.DB.Query("SELECT name FROM sqlite_master WHERE type='table'"); err == nil {
+			for rows.Next() {
+				var name string
+				if rows.Scan(&name) == nil {
+					tables = append(tables, name)
+				}
+			}
+			rows.Close()
+		}
+	}
+	for _, t := range tables {
+		if !tableOwnedBy(prefix, longer, t) || !validTableName(t) {
+			continue
+		}
+		_, _ = database.DB.Exec("DROP TABLE IF EXISTS `" + t + "`")
+	}
+	// 插件配置（键名 plugin.<插件名>.*）
+	keyPrefix := "plugin." + p.Name + "."
+	if rows, err := database.DB.Query("SELECT k FROM settings"); err == nil {
+		var keys []string
+		for rows.Next() {
+			var k string
+			if rows.Scan(&k) == nil && strings.HasPrefix(k, keyPrefix) {
+				keys = append(keys, k)
+			}
+		}
+		rows.Close()
+		for _, k := range keys {
+			_, _ = database.DB.Exec("DELETE FROM settings WHERE k=?", k)
+		}
+	}
+	_, _ = database.DB.Exec("DELETE FROM plugin_logs WHERE plugin_slug=?", p.SlugOf())
+	// 插件上传素材目录
+	assetDir := filepath.Join(config.Cfg.UploadDir, "plugins", p.SlugOf())
+	if _, ok := util.SafePathSegment(p.SlugOf()); ok && pathWithin(filepath.Join(config.Cfg.UploadDir, "plugins"), assetDir) {
+		_ = os.RemoveAll(assetDir)
+	}
+}
+
+var tableNameRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+func validTableName(name string) bool { return tableNameRe.MatchString(name) }
+
+// Enabled 插件是否已启用（按展示名）。
+func Enabled(name string) bool { return enabledSet()[name] }
 
 // SetEnabled 启用/禁用插件
 func SetEnabled(name string, on bool) {
@@ -555,8 +878,8 @@ func CallFilter(content string) string {
 	if time.Now().After(filterCache.exp) {
 		filterCache.rules = nil
 		enabled := enabledSet()
-		for name, p := range cachedPlugins() {
-			if !enabled[name] {
+		for _, p := range sortedPluginList(cachedPlugins()) {
+			if !enabled[p.Name] {
 				continue
 			}
 			for _, h := range p.Hooks {
@@ -581,8 +904,8 @@ func CallFilter(content string) string {
 func CallHTML(hook string) string {
 	var b strings.Builder
 	enabled := enabledSet()
-	for name, p := range cachedPlugins() {
-		if !enabled[name] {
+	for _, p := range sortedPluginList(cachedPlugins()) {
+		if !enabled[p.Name] {
 			continue
 		}
 		cfg := GetConfig(p)

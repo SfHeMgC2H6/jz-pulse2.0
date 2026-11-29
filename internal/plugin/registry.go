@@ -59,9 +59,9 @@ type JobReg struct {
 
 // App 一个已加载的应用型插件实例
 type App struct {
-	Dir     string // 目录名（生命周期操作的键）
-	Plugin  *Plugin
-	Worker  *Worker
+	Dir    string // 目录名（生命周期操作的键）
+	Plugin *Plugin
+	Worker *Worker
 
 	Routes      []RouteReg
 	Pages       []PageReg
