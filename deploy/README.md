@@ -175,6 +175,13 @@ systemctl start clearlove-jyzx
 - 升级前仍建议备份 `data/` 与 `uploads/`；安装脚本只备份二进制，不替换用户数据。
 - 如果 Nginx 不在本机，请把代理地址加入 systemd 单元的
   `CLEARLOVE_TRUSTED_PROXIES`，否则服务端取不到真实客户端 IP。
+- 多实例部署建议设置 `CLEARLOVE_SHARED_RATE_LIMIT=1`，使用数据库共享限流；
+  设置缓存已带 60 秒 TTL。
+- 未安装实例暴露公网时，建议设置 `CLEARLOVE_INSTALL_TOKEN=<随机串>`，
+  安装向导需填写相同令牌。
+- 备份：后台「备份恢复」可下载 zip；SQLite 恢复需停服后执行
+  `./clearlove restore data/pending-restore.zip`，再启动服务。
+- 视频转码需服务器安装 `ffmpeg`，并在后台设置中开启「视频转码」。
 - 使用 Cloudflare 时保留 `nginx-jyzx.conf` 的 real_ip 段；不用 Cloudflare 可删除。
   Cloudflare 网段更新后需同步维护。
 - 证书路径、`server_name`、Nginx 日志路径请按实际服务器修改后再

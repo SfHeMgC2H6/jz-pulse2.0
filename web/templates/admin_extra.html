@@ -1,0 +1,165 @@
+{{/* 后台内容中枢：评论 / 聊天 / 必吃榜 / 封禁 / 审计 / 备份 / 商城 */}}
+
+{{define "pg_admin_comments"}}
+<h1 class="page-title">评论管理</h1>
+<form class="card inline-form" method="get" action="/admin/comments">
+  <input type="search" name="q" value="{{.q}}" placeholder="搜索评论内容或昵称">
+  <button class="btn btn-ghost" type="submit">搜索</button>
+</form>
+<div class="card table-card"><div class="table-scroll"><table class="table">
+  <thead><tr><th>ID</th><th>帖子</th><th>昵称</th><th>内容</th><th>状态</th><th>时间</th><th>操作</th></tr></thead>
+  <tbody>{{range .comments}}
+  <tr>
+    <td>{{.ID}}</td>
+    <td><a href="/post/{{.PostID}}" target="_blank">#{{.PostID}}</a></td>
+    <td>{{.Nickname}}</td>
+    <td class="content-cell">{{.Content}}</td>
+    <td>{{if eq .Status 1}}<span class="tag ok">可见</span>{{else}}<span class="tag warn">已隐藏</span>{{end}}</td>
+    <td>{{datefmt .CreatedAt}}</td>
+    <td class="row-actions">
+      <form method="post" action="/admin/comments/handle" class="inline-form">
+        <input type="hidden" name="_csrf" value="{{$.csrf}}"><input type="hidden" name="id" value="{{.ID}}">
+        <input type="hidden" name="action" value="{{if eq .Status 1}}hide{{else}}show{{end}}">
+        <button class="mini-btn" type="submit">{{if eq .Status 1}}隐藏{{else}}恢复{{end}}</button>
+      </form>
+      <form method="post" action="/admin/comments/handle" class="inline-form" data-confirm="确定删除该评论吗？">
+        <input type="hidden" name="_csrf" value="{{$.csrf}}"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="action" value="delete">
+        <button class="mini-btn danger" type="submit">删除</button>
+      </form>
+    </td>
+  </tr>
+  {{else}}<tr><td colspan="7" class="empty">没有评论</td></tr>{{end}}</tbody>
+</table></div></div>
+{{end}}
+
+{{define "pg_admin_chat"}}
+<h1 class="page-title">聊天管理</h1>
+<div class="card table-card"><div class="table-scroll"><table class="table">
+  <thead><tr><th>ID</th><th>用户</th><th>内容</th><th>图片</th><th>时间</th><th>操作</th></tr></thead>
+  <tbody>{{range .messages}}
+  <tr>
+    <td>{{.ID}}</td><td>{{.Username}}</td><td class="content-cell">{{.Content}}</td>
+    <td>{{if .Image}}<a href="{{.Image}}" target="_blank" rel="noopener">查看</a>{{end}}</td>
+    <td>{{datefmt .CreatedAt}}</td>
+    <td><form method="post" action="/admin/chat/delete" class="inline-form" data-confirm="确定删除该消息吗？">
+      <input type="hidden" name="_csrf" value="{{$.csrf}}"><input type="hidden" name="id" value="{{.ID}}">
+      <button class="mini-btn danger" type="submit">删除</button></form></td>
+  </tr>
+  {{else}}<tr><td colspan="6" class="empty">没有聊天消息</td></tr>{{end}}</tbody>
+</table></div></div>
+{{end}}
+
+{{define "pg_admin_food"}}
+<h1 class="page-title">必吃榜管理</h1>
+<div class="card table-card"><div class="table-scroll"><table class="table">
+  <thead><tr><th>ID</th><th>店铺</th><th>位置</th><th>投稿人</th><th>状态</th><th>时间</th><th>操作</th></tr></thead>
+  <tbody>{{range .places}}
+  <tr>
+    <td>{{.ID}}</td><td>{{.Shop}}</td><td>{{.Location}}</td><td>{{.Username}}</td>
+    <td>{{if eq .Status 1}}<span class="tag ok">正常</span>{{else}}<span class="tag warn">已隐藏</span>{{end}}</td>
+    <td>{{datefmt .CreatedAt}}</td>
+    <td class="row-actions">
+      <form method="post" action="/admin/food/handle" class="inline-form">
+        <input type="hidden" name="_csrf" value="{{$.csrf}}"><input type="hidden" name="id" value="{{.ID}}">
+        <input type="hidden" name="action" value="{{if eq .Status 1}}hide{{else}}show{{end}}">
+        <button class="mini-btn" type="submit">{{if eq .Status 1}}隐藏{{else}}恢复{{end}}</button>
+      </form>
+      <form method="post" action="/admin/food/handle" class="inline-form" data-confirm="确定删除该店铺及评价吗？">
+        <input type="hidden" name="_csrf" value="{{$.csrf}}"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="action" value="delete">
+        <button class="mini-btn danger" type="submit">删除</button>
+      </form>
+    </td>
+  </tr>
+  {{else}}<tr><td colspan="7" class="empty">没有店铺</td></tr>{{end}}</tbody>
+</table></div></div>
+{{end}}
+
+{{define "pg_admin_bans"}}
+<h1 class="page-title">封禁管理</h1>
+<div class="card">
+  <h3>新增封禁</h3>
+  <form method="post" action="/admin/bans/add" class="grid2">
+    <input type="hidden" name="_csrf" value="{{.csrf}}">
+    <label>类型<select name="btype"><option value="ip">IP</option><option value="fingerprint">浏览器指纹</option></select></label>
+    <label>封禁值<input type="text" name="value" maxlength="128" required placeholder="IP 或指纹"></label>
+    <label>时长（小时，留空为永久）<input type="number" name="hours" min="0" max="87600"></label>
+    <label>操作<button class="btn btn-primary" type="submit">添加封禁</button></label>
+  </form>
+</div>
+<div class="card table-card"><div class="table-scroll"><table class="table">
+  <thead><tr><th>ID</th><th>类型</th><th>值</th><th>到期时间</th><th>状态</th><th>操作</th></tr></thead>
+  <tbody>{{range .bans}}
+  <tr>
+    <td>{{.ID}}</td><td>{{.Type}}</td><td class="content-cell">{{.Value}}</td>
+    <td>{{if .ExpiresAt}}{{datefmt .ExpiresAt}}{{else}}永久{{end}}</td>
+    <td>{{if .Expired}}<span class="tag warn">已过期</span>{{else}}<span class="tag ok">生效中</span>{{end}}</td>
+    <td><form method="post" action="/admin/bans/delete" class="inline-form" data-confirm="确定解除该封禁吗？">
+      <input type="hidden" name="_csrf" value="{{$.csrf}}"><input type="hidden" name="id" value="{{.ID}}">
+      <button class="mini-btn danger" type="submit">解除</button></form></td>
+  </tr>
+  {{else}}<tr><td colspan="6" class="empty">没有封禁记录</td></tr>{{end}}</tbody>
+</table></div></div>
+{{end}}
+
+{{define "pg_admin_audit"}}
+<h1 class="page-title">审计日志</h1>
+<form class="card inline-form" method="get" action="/admin/audit">
+  <input type="search" name="q" value="{{.q}}" placeholder="搜索操作 / 目标 / 管理员">
+  <button class="btn btn-ghost" type="submit">搜索</button>
+</form>
+<div class="card table-card"><div class="table-scroll"><table class="table">
+  <thead><tr><th>ID</th><th>管理员</th><th>操作</th><th>目标</th><th>详情</th><th>IP</th><th>时间</th></tr></thead>
+  <tbody>{{range .logs}}
+  <tr><td>{{.ID}}</td><td>{{.AdminName}}</td><td>{{.Action}}</td><td>{{.Target}}</td><td class="content-cell">{{.Detail}}</td><td>{{.IP}}</td><td>{{datefmt .CreatedAt}}</td></tr>
+  {{else}}<tr><td colspan="7" class="empty">没有日志</td></tr>{{end}}</tbody>
+</table></div></div>
+{{end}}
+
+{{define "pg_admin_backup"}}
+<h1 class="page-title">备份与恢复</h1>
+{{if .restored}}<p class="muted">备份包已上传并通过校验。请先停止服务，执行页面中的 restore 命令完成恢复，再启动服务。</p>{{end}}
+<div class="grid2">
+  <div class="card">
+    <h3>下载备份</h3>
+    <p class="muted">当前数据库：{{.driver}}。SQLite 会打包数据库、config.json 与 uploads；MySQL 使用 mysqldump。</p>
+    <a class="btn btn-primary" href="/admin/backup/download">下载备份 zip</a>
+  </div>
+  <div class="card">
+    <h3>上传恢复包</h3>
+    {{if .sqlite}}
+    <form method="post" action="/admin/backup/restore" enctype="multipart/form-data">
+      <input type="hidden" name="_csrf" value="{{.csrf}}">
+      <input type="file" name="file" accept=".zip" required>
+      <button class="btn btn-ghost" type="submit" onclick="return confirm('恢复会覆盖当前数据，确定上传吗？')">上传并校验</button>
+    </form>
+    <p class="muted">上传后需在服务器执行：<code>systemctl stop clearlove-jyzx &amp;&amp; ./clearlove restore {{.pendingPath}} &amp;&amp; systemctl start clearlove-jyzx</code></p>
+    {{else}}<p class="muted">MySQL 备份为 database.sql，请使用 mysql 命令行恢复。</p>{{end}}
+    {{if .pending}}<p class="muted">已存在待恢复包：{{.pendingPath}}</p>{{end}}
+  </div>
+</div>
+{{end}}
+
+{{define "pg_admin_shop"}}
+<h1 class="page-title">商城管理</h1>
+<div class="card">
+  <h3>新增物品</h3>
+  <form method="post" action="/admin/shop/create" class="grid2">
+    <input type="hidden" name="_csrf" value="{{.csrf}}">
+    <label>名称<input type="text" name="name" maxlength="30" required></label>
+    <label>价格（硬币）<input type="number" name="cost" min="0.1" step="0.1" required></label>
+    <label>徽章文字（可选）<input type="text" name="badge" maxlength="20" placeholder="例如：元老"></label>
+    <label>描述<input type="text" name="description" maxlength="200"></label>
+    <label>操作<button class="btn btn-primary" type="submit">上架</button></label>
+  </form>
+</div>
+<div class="card table-card"><div class="table-scroll"><table class="table">
+  <thead><tr><th>ID</th><th>名称</th><th>价格</th><th>徽章</th><th>状态</th><th>操作</th></tr></thead>
+  <tbody>{{range .items}}
+  <tr><td>{{.ID}}</td><td>{{.Name}}</td><td>{{coins .Cost}}</td><td>{{.Badge}}</td>
+    <td>{{if eq .Enabled 1}}<span class="tag ok">上架</span>{{else}}<span class="tag warn">下架</span>{{end}}</td>
+    <td><form method="post" action="/admin/shop/delete" class="inline-form" data-confirm="确定删除该物品吗？">
+      <input type="hidden" name="_csrf" value="{{$.csrf}}"><input type="hidden" name="id" value="{{.ID}}">
+      <button class="mini-btn danger" type="submit">删除</button></form></td></tr>
+  {{else}}<tr><td colspan="6" class="empty">商城为空</td></tr>{{end}}</tbody>
+</table></div></div>
+{{end}}

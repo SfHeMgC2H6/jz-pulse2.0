@@ -108,6 +108,11 @@ func APIEvents(w http.ResponseWriter, r *http.Request) {
 		if item.ActorID > 0 && item.ActorID == u.ID {
 			continue
 		}
+		// 私信事件没有帖子，直接返回；其余事件都需要检查帖子可见性。
+		if item.Type == "message" {
+			events = append(events, item)
+			continue
+		}
 		if item.PostID <= 0 {
 			continue
 		}
@@ -219,6 +224,14 @@ func clipEventText(s string) string {
 		return string(runes[:eventExcerptRunes]) + "…"
 	}
 	return s
+}
+
+// addMessageEvent 私信事件：没有帖子，to_user_id 为收件人。
+func addMessageEvent(fromID, toID int64, actor, content string) {
+	if fromID <= 0 || toID <= 0 || fromID == toID {
+		return
+	}
+	addEvent("message", 0, fromID, toID, 0, actor, content)
 }
 
 // fingerprintUserID 登录用户点赞使用 "u<ID>" 指纹；匿名指纹返回 0。

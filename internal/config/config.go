@@ -11,22 +11,24 @@ import (
 )
 
 // Version 当前应用版本号，用于检查更新
-const Version = "2.1.61"
+const Version = "2.2.0"
 
 // Cfg 全局配置单例
 var Cfg Config
 
 // Config 持久化到 data/config.json 的配置项
 type Config struct {
-	Installed      bool     `json:"installed"`       // 是否已完成安装
-	DBType         string   `json:"db_type"`         // sqlite | mysql
-	SQLitePath     string   `json:"sqlite_path"`     // SQLite 文件路径
-	MySQLDsn       string   `json:"mysql_dsn"`       // MySQL DSN
-	Secret         string   `json:"secret"`          // 会话签名密钥
-	DataDir        string   `json:"data_dir"`        // 数据目录
-	UploadDir      string   `json:"upload_dir"`      // 上传目录
-	Version        string   `json:"version"`         // 安装时的程序版本
-	TrustedProxies []string `json:"trusted_proxies"` // 可信反向代理 IP/CIDR（默认仅回环）
+	Installed       bool     `json:"installed"`         // 是否已完成安装
+	DBType          string   `json:"db_type"`           // sqlite | mysql
+	SQLitePath      string   `json:"sqlite_path"`       // SQLite 文件路径
+	MySQLDsn        string   `json:"mysql_dsn"`         // MySQL DSN
+	Secret          string   `json:"secret"`            // 会话签名密钥
+	DataDir         string   `json:"data_dir"`          // 数据目录
+	UploadDir       string   `json:"upload_dir"`        // 上传目录
+	Version         string   `json:"version"`           // 安装时的程序版本
+	TrustedProxies  []string `json:"trusted_proxies"`   // 可信反向代理 IP/CIDR（默认仅回环）
+	InstallToken    string   `json:"-"`                 // 一次性安装令牌（环境变量注入，不落盘）
+	SharedRateLimit bool     `json:"shared_rate_limit"` // 多实例部署时使用数据库共享限流
 }
 
 // dir 返回数据目录（默认 ./data）
@@ -67,6 +69,10 @@ func Load() {
 		Cfg.UploadDir = "uploads"
 	}
 	applyEnvDirs() // 环境变量优先级最高
+	Cfg.InstallToken = strings.TrimSpace(os.Getenv("CLEARLOVE_INSTALL_TOKEN"))
+	if v := strings.TrimSpace(os.Getenv("CLEARLOVE_SHARED_RATE_LIMIT")); v == "1" || strings.EqualFold(v, "true") {
+		Cfg.SharedRateLimit = true
+	}
 	if v := strings.TrimSpace(os.Getenv("CLEARLOVE_TRUSTED_PROXIES")); v != "" {
 		Cfg.TrustedProxies = nil
 		for _, part := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ';' }) {

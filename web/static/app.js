@@ -621,6 +621,7 @@
     var state = document.getElementById('load-state');
     var sentinel = document.getElementById('sentinel');
     var topic = box.dataset.topic || '';
+    var sort = box.dataset.sort || (location.pathname === '/hot' ? 'hot' : '');
     var last = 0, loading = false, done = false;
     var io = null;
     var PAGE = 10;
@@ -661,7 +662,8 @@
       state.setAttribute('role', 'status');
       state.removeAttribute('tabindex');
       state.textContent = '加载中...';
-      api('/api/v1/posts?before=' + last + '&limit=' + PAGE + '&topic=' + encodeURIComponent(topic))
+      api('/api/v1/posts?before=' + last + '&limit=' + PAGE + '&topic=' + encodeURIComponent(topic) +
+        (sort ? '&sort=' + encodeURIComponent(sort) : ''))
         .then(function (r) {
           loading = false;
           state.classList.remove('is-loading');
@@ -674,6 +676,7 @@
           }
           var posts = r.posts || [];
           posts.forEach(function (p) { box.appendChild(cardEl(p)); });
+          if (sort === 'hot') { finish(posts.length ? '热榜已加载' : '热榜暂时没有内容'); return; }
           if (posts.length) last = posts[posts.length - 1].id;
           if (posts.length < PAGE) {
             finish(last ? '已经到底啦' : '还没有帖子，点击右下角发布第一条');
@@ -746,6 +749,40 @@
       api('/api/v1/reports', { method: 'POST', body: fd }).then(function (r) {
         toast((r && r.msg) || (r.ok ? '举报已提交' : '举报失败'));
       });
+      return;
+    }
+    var fav = ev.target.closest('.fav-btn');
+    if (fav) {
+      ev.preventDefault();
+      if (fav.disabled) return;
+      fav.disabled = true;
+      api('/api/v1/posts/' + fav.dataset.id + '/favorite', { method: 'POST' })
+        .then(function (r) {
+          if (!r || !r.ok) { toast((r && r.msg) || '操作失败'); return; }
+          fav.classList.toggle('is-fav', !!r.favorited);
+          fav.setAttribute('aria-pressed', r.favorited ? 'true' : 'false');
+          var c = fav.querySelector('.fav-count');
+          if (c) c.textContent = r.favorites;
+        })
+        .catch(function () { toast('网络异常，请稍后重试'); })
+        .then(function () { fav.disabled = false; });
+      return;
+    }
+    var follow = ev.target.closest('#follow-btn');
+    if (follow) {
+      ev.preventDefault();
+      if (follow.disabled) return;
+      follow.disabled = true;
+      api('/api/v1/users/' + follow.dataset.id + '/follow', { method: 'POST' })
+        .then(function (r) {
+          if (!r || !r.ok) { toast((r && r.msg) || '操作失败'); return; }
+          follow.classList.toggle('is-following', !!r.following);
+          follow.textContent = r.following ? '已关注' : '+ 关注';
+          follow.setAttribute('aria-pressed', r.following ? 'true' : 'false');
+        })
+        .catch(function () { toast('网络异常，请稍后重试'); })
+        .then(function () { follow.disabled = false; });
+      return;
     }
   });
 
@@ -755,27 +792,109 @@
     var form = document.getElementById('comment-form');
     if (!form) return;
     var list = document.getElementById('comment-list');
+    var parentInput = document.getElementById('comment-parent');
+    var replyTip = document.getElementById('comment-reply-tip');
+    var totalEl = document.getElementById('comment-total');
+    var moreBtn = document.getElementById('comment-more');
+
+    function clearReply() {
+      if (parentInput) parentInput.value = '0';
+      if (replyTip) { replyTip.hidden = true; replyTip.textContent = ''; }
+    }
+
+    // 回复按钮：记录 parent_id 并在输入框上方提示
+    document.addEventListener('click', function (ev) {
+      var rb = ev.target.closest('.reply-btn');
+      if (!rb) return;
+      if (parentInput) parentInput.value = rb.dataset.id || '0';
+      if (replyTip) {
+        replyTip.hidden = false;
+        replyTip.textContent = '正在回复 @' + (rb.dataset.nick || '匿名') + '（再次点击其它回复可切换，提交后自动取消）';
+      }
+      var ta = form.querySelector('textarea[name=content]');
+      if (ta) { ta.focus(); }
+    });
+
+    function commentNode(c, isReply) {
+      var item = el('div', 'comment-item' + (isReply ? ' reply-item' : ''));
+      if (c.id) item.dataset.id = c.id;
+      if (c.avatar) {
+        var img = el('img', 'avatar small');
+        img.src = c.avatar; img.alt = c.nickname || '';
+        item.appendChild(img);
+      } else {
+        item.appendChild(el('span', 'avatar small', (c.nickname || '匿')[0]));
+      }
+      var body = el('div', 'comment-body');
+      var nick = el('span', 'nickname', c.nickname || '匿名');
+      body.appendChild(nick);
+      if (c.level) body.appendChild(el('span', 'level-badge lv' + c.level, 'Lv' + c.level));
+      body.appendChild(el('p', '', c.content || ''));
+      body.appendChild(el('time', '', timeText(c.created_at)));
+      var rb = el('button', 'reply-btn', '回复');
+      rb.type = 'button'; rb.dataset.id = c.id || ''; rb.dataset.nick = c.nickname || '';
+      body.appendChild(rb);
+      if (c.replies && c.replies.length) {
+        var box = el('div', 'comment-replies');
+        c.replies.forEach(function (r) { box.appendChild(commentNode(r, true)); });
+        body.appendChild(box);
+      }
+      item.appendChild(body);
+      return item;
+    }
+
     form.addEventListener('submit', function (ev) {
       ev.preventDefault();
       var fd = new FormData(form);
       fd.append('post_id', form.dataset.post);
       var btn = form.querySelector('button[type=submit]');
       btn.disabled = true;
+      var parentID = parentInput ? parentInput.value : '0';
       api('/api/v1/comments', { method: 'POST', body: fd }).then(function (r) {
         btn.disabled = false;
         if (!r || !r.ok) { toast((r && r.msg) || '评论失败'); return; }
         var empty = list.querySelector('.empty');
         if (empty) empty.remove();
-        var item = el('div', 'comment-item');
-        item.appendChild(el('span', 'avatar small', (fd.get('nickname') || '匿')[0]));
-        var body = el('div', 'comment-body');
-        body.appendChild(el('span', 'nickname', fd.get('nickname') || '匿名'));
-        body.appendChild(el('p', '', fd.get('content')));
-        item.appendChild(body);
-        list.appendChild(item);
+        var node = commentNode({
+          id: r.id, nickname: fd.get('nickname') || '匿名',
+          content: fd.get('content') || '', created_at: new Date().toISOString(),
+          parent_id: Number(parentID) || 0
+        }, Number(parentID) > 0);
+        if (Number(parentID) > 0) {
+          var target = list.querySelector('.comment-item[data-id="' + parentID + '"] .comment-body');
+          if (target) {
+            var replies = target.querySelector('.comment-replies');
+            if (!replies) { replies = el('div', 'comment-replies'); target.appendChild(replies); }
+            replies.appendChild(node);
+          } else {
+            list.appendChild(node); // 原评论已删除时退化为顶层
+          }
+        } else {
+          list.appendChild(node);
+        }
+        if (totalEl) totalEl.textContent = String((parseInt(totalEl.textContent, 10) || 0) + 1);
         form.reset();
-      });
+        clearReply();
+      }).catch(function () { btn.disabled = false; toast('网络异常，请稍后重试'); });
     });
+
+    if (moreBtn && list) {
+      moreBtn.addEventListener('click', function () {
+        var cursor = moreBtn.dataset.cursor || '0';
+        moreBtn.disabled = true;
+        api('/api/v1/posts/' + list.dataset.post + '/comments?before=' + encodeURIComponent(cursor) + '&limit=20')
+          .then(function (r) {
+            moreBtn.disabled = false;
+            if (!r || !r.ok) { toast((r && r.msg) || '加载失败'); return; }
+            var rows = r.comments || [];
+            var frag = document.createDocumentFragment();
+            rows.forEach(function (c) { frag.appendChild(commentNode(c, false)); });
+            list.insertBefore(frag, list.firstChild);
+            if (r.cursor) moreBtn.dataset.cursor = r.cursor;
+            if (!r.cursor || rows.length === 0) moreBtn.remove();
+          }).catch(function () { moreBtn.disabled = false; toast('网络异常'); });
+      });
+    }
   }
 
   /* ---------------- 发帖页：验证码 + 上传进度 ---------------- */
@@ -1368,6 +1487,9 @@
     var closeBtn = document.getElementById('prefs-close');
     var font = document.getElementById('prefs-font');
     var fontVal = document.getElementById('prefs-font-value');
+    var emailPost = document.getElementById('pref-email-post');
+    var emailComment = document.getElementById('pref-email-comment');
+    var langSel = document.getElementById('pref-lang');
     var status = document.getElementById('prefs-status');
     var timer = null, fontRaf = 0, pendingSize = 0;
 
@@ -1414,7 +1536,10 @@
           body: JSON.stringify({
             theme: curTheme(),
             columns: parseInt(curCols(), 10),
-            font_scale: curFont()
+            font_scale: curFont(),
+            email_new_post: emailPost && emailPost.checked ? 1 : 0,
+            email_comment: emailComment && emailComment.checked ? 1 : 0,
+            lang: langSel ? langSel.value : 'zh'
           })
         }).then(function (r) {
           if (r && r.ok) setStatus('已保存');
@@ -1480,6 +1605,15 @@
         root.style.setProperty('--clv-font-scale', size + '%');
         if (fontVal) fontVal.textContent = size + '%';
         persist();
+      });
+    }
+    [emailPost, emailComment].forEach(function (el) {
+      if (el) el.addEventListener('change', persist);
+    });
+    if (langSel) {
+      langSel.addEventListener('change', function () {
+        persist();
+        setTimeout(function () { location.reload(); }, 500);
       });
     }
   }
@@ -2159,6 +2293,74 @@
   CLV.hooks.cardEl = CLV.hooks.cardEl || [];
   CLV.hooks.afterRender = CLV.hooks.afterRender || [];
 
+  /* ---------------- PWA / 浏览器通知 ---------------- */
+
+  function initPWA() {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(function () { });
+    }
+    var btn = document.getElementById('notify-enable');
+    var status = document.getElementById('notify-status');
+    if (!btn || !('Notification' in window) || !window.CLV.userID) return;
+    function render() {
+      if (!status) return;
+      if (localStorage.getItem('clv_notify') === '1' && Notification.permission === 'granted') {
+        status.textContent = '浏览器通知已开启（页面打开时生效）';
+        btn.textContent = '关闭浏览器通知';
+      } else {
+        status.textContent = '开启后，新评论、@提醒和私信会通过系统通知提示';
+        btn.textContent = '开启浏览器通知';
+      }
+    }
+    btn.addEventListener('click', function () {
+      if (localStorage.getItem('clv_notify') === '1') {
+        localStorage.removeItem('clv_notify');
+        render();
+        return;
+      }
+      Notification.requestPermission().then(function (p) {
+        if (p === 'granted') {
+          localStorage.setItem('clv_notify', '1');
+          startEventPolling();
+        }
+        render();
+      });
+    });
+    if (localStorage.getItem('clv_notify') === '1' && Notification.permission === 'granted') startEventPolling();
+    render();
+  }
+
+  var eventCursor = 0, eventTimer = null;
+  function startEventPolling() {
+    if (eventTimer) return;
+    api('/api/v1/events?latest=1').then(function (r) {
+      if (r && r.ok) eventCursor = r.cursor || 0;
+      var tick = function () {
+        api('/api/v1/events?after=' + eventCursor + '&limit=20').then(function (res) {
+          if (!res || !res.ok) return;
+          (res.events || []).forEach(function (ev) {
+            if (!ev || !ev.id) return;
+            eventCursor = Math.max(eventCursor, ev.id);
+            if (Notification.permission !== 'granted') return;
+            var title = { comment: '新评论', mention: '有人提到了你', message: '新私信', like: '新点赞', tip: '收到投币', post: '新帖子' }[ev.type] || '新消息';
+            var body = (ev.actor ? ev.actor + '：' : '') + (ev.excerpt || '');
+            try {
+              var n = new Notification(title, { body: body, icon: '/static/favicon-192x192.png', tag: 'clv-' + ev.id });
+              n.onclick = function () {
+                window.focus();
+                var url = ev.type === 'message' ? '/messages' : (ev.post_id ? '/post/' + ev.post_id : '/');
+                window.location.href = url;
+              };
+            } catch (e) { }
+          });
+          if (res.cursor) eventCursor = Math.max(eventCursor, res.cursor);
+        });
+        eventTimer = setTimeout(tick, 60000);
+      };
+      tick();
+    });
+  }
+
   /* ---------------- 启动 ---------------- */
 
   document.addEventListener('DOMContentLoaded', function () {
@@ -2181,6 +2383,7 @@
     initFoodImagePreview();
     initFoodCaptcha();
     initFoodRating();
+    initPWA();
     syncThemeAttrs();
   });
 })();

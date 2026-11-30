@@ -42,6 +42,7 @@
 
     <section class="install-step" data-step="2">
       <h2>第二步：网站信息</h2>
+      {{if .tokenRequired}}<label>安装令牌<input type="password" name="install_token" required autocomplete="off" placeholder="由服务器环境变量提供"></label>{{end}}
       <label>网站名称<input type="text" name="site_name" maxlength="30" required placeholder="例如：ClearLove 表白墙"></label>
       <p class="muted">该名称将显示在前台导航栏与页面标题中，安装后可在后台修改。</p>
     </section>

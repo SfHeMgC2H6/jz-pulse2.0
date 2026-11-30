@@ -5,6 +5,7 @@ package handlers
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,13 +95,58 @@ func AdminDashboard(w http.ResponseWriter, r *http.Request) {
 			UNION
 			SELECT user_id, ip FROM comments WHERE created_at >= ?
 		) t`, week, week)
+	// 近 7 天趋势（按本地自然日）
+	type dayStat struct {
+		Day      string
+		Posts    int64
+		Comments int64
+		Users    int64
+	}
+	var daily []dayStat
+	for i := 6; i >= 0; i-- {
+		dayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, nowLocal.Location()).AddDate(0, 0, -i)
+		dayEnd := dayStart.AddDate(0, 0, 1)
+		s, e := dayStart.UTC().Format(time.RFC3339), dayEnd.UTC().Format(time.RFC3339)
+		daily = append(daily, dayStat{
+			Day:      dayStart.Format("01-02"),
+			Posts:    models.QueryInt("SELECT COUNT(1) FROM posts WHERE created_at>=? AND created_at<?", s, e),
+			Comments: models.QueryInt("SELECT COUNT(1) FROM comments WHERE created_at>=? AND created_at<?", s, e),
+			Users:    models.QueryInt("SELECT COUNT(1) FROM users WHERE created_at>=? AND created_at<?", s, e),
+		})
+	}
+	type topPost struct {
+		ID       int64
+		Nickname string
+		Content  string
+		Likes    int64
+		Comments int64
+	}
+	var topPosts []topPost
+	if rows, err := database.DB.Query(
+		`SELECT id,IFNULL(nickname,'匿名'),IFNULL(content,''),IFNULL(like_count,0),IFNULL(comment_count,0)
+		 FROM posts WHERE status=1 ORDER BY (IFNULL(like_count,0)*3+IFNULL(comment_count,0)*2+IFNULL(coin_count,0)*5) DESC LIMIT 5`); err == nil {
+		for rows.Next() {
+			var p topPost
+			if rows.Scan(&p.ID, &p.Nickname, &p.Content, &p.Likes, &p.Comments) == nil {
+				if r := []rune(p.Content); len(r) > 40 {
+					p.Content = string(r[:40]) + "…"
+				}
+				topPosts = append(topPosts, p)
+			}
+		}
+		rows.Close()
+	}
 	data := map[string]any{
-		"users":    models.QueryInt("SELECT COUNT(1) FROM users"),
-		"posts":    models.QueryInt("SELECT COUNT(1) FROM posts"),
-		"today":    models.QueryInt("SELECT COUNT(1) FROM posts WHERE created_at >= ?", today),
-		"active7":  active,
-		"comments": models.QueryInt("SELECT COUNT(1) FROM comments"),
-		"reports":  models.QueryInt("SELECT COUNT(1) FROM reports WHERE status=0"),
+		"users":     models.QueryInt("SELECT COUNT(1) FROM users"),
+		"posts":     models.QueryInt("SELECT COUNT(1) FROM posts"),
+		"today":     models.QueryInt("SELECT COUNT(1) FROM posts WHERE created_at >= ?", today),
+		"active7":   active,
+		"comments":  models.QueryInt("SELECT COUNT(1) FROM comments"),
+		"reports":   models.QueryInt("SELECT COUNT(1) FROM reports WHERE status=0"),
+		"daily":     daily,
+		"topPosts":  topPosts,
+		"messages":  models.QueryInt("SELECT COUNT(1) FROM messages"),
+		"auditLogs": models.QueryInt("SELECT COUNT(1) FROM audit_logs"),
 	}
 	// 应用型插件可改写仪表盘统计（filter.admin.stats）
 	if plugin.HasApps() {
@@ -175,6 +221,7 @@ func AdminPostDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deletePostCascade(id)
+	auditLog(r, "post_delete", int64ToStr(id), "")
 	if isAJAX(r) {
 		okJSON(w, nil)
 		return
@@ -205,6 +252,7 @@ func AdminPostBan(w http.ResponseWriter, r *http.Request) {
 			addBan("fingerprint", fp)
 		}
 	}
+	auditLog(r, "post_ban", int64ToStr(id), "kind="+kind)
 	if isAJAX(r) {
 		okJSON(w, nil)
 		return
@@ -230,7 +278,7 @@ func AdminSettings(w http.ResponseWriter, r *http.Request) {
 		"smtp_host", "smtp_port", "smtp_user", "smtp_pass", "smtp_from",
 		"ai_enabled", "ai_base", "ai_key", "ai_model", "ai_autopatrol", "ai_precheck",
 		"ai_vision", "ai_precheck_fail", "ai_auto_delete", "ai_auto_ban",
-		"update_url", "donate_img", "cloud_api", "admin_nicknames"}
+		"update_url", "update_pubkey", "cdn_base", "video_transcode", "donate_img", "cloud_api", "admin_nicknames"}
 	s := map[string]string{}
 	for _, k := range keys {
 		s[k] = models.GetSetting(k)
@@ -245,8 +293,10 @@ func AdminSettingsSave(w http.ResponseWriter, r *http.Request) {
 	if a := requireAdmin(w, r, models.PermSetting); a == nil {
 		return
 	}
+	_ = r.ParseForm()
 	textKeys := []string{"site_name", "site_url", "theme_bg", "smtp_host", "smtp_port", "smtp_user",
-		"smtp_pass", "smtp_from", "ai_base", "ai_key", "ai_model", "update_url", "donate_img", "cloud_api", "admin_nicknames"}
+		"smtp_pass", "smtp_from", "ai_base", "ai_key", "ai_model", "update_url", "update_pubkey",
+		"cdn_base", "donate_img", "cloud_api", "admin_nicknames"}
 	vals := map[string]string{}
 	for _, k := range textKeys {
 		// 以“表单是否包含该字段”为准，允许管理员清空输入框来关闭 SMTP/AI/更新源。
@@ -293,9 +343,15 @@ func AdminSettingsSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 站外请求地址必须是 HTTPS，防止被配置成内网地址后触发 SSRF。
-	for _, k := range []string{"update_url", "cloud_api"} {
+	for _, k := range []string{"update_url", "cloud_api", "cdn_base"} {
 		if v := strings.TrimSpace(vals[k]); v != "" && util.SecureRemoteURL(v) != nil {
 			delete(vals, k)
+		}
+	}
+	// 更新签名公钥必须是 32 字节 Ed25519 公钥的十六进制。
+	if v := strings.TrimSpace(vals["update_pubkey"]); v != "" {
+		if raw, err := hex.DecodeString(v); err != nil || len(raw) != 32 {
+			delete(vals, "update_pubkey")
 		}
 	}
 	// 保存 AI 配置前做一次真实连通性测试，避免把 /v4 之类的错误地址写进库。
@@ -334,7 +390,7 @@ func AdminSettingsSave(w http.ResponseWriter, r *http.Request) {
 		_ = models.SetSetting(k, v)
 	}
 	for _, k := range []string{"allow_register", "require_login_post", "new_post_mail", "ai_enabled", "ai_autopatrol", "ai_precheck",
-		"ai_vision", "ai_auto_delete", "ai_auto_ban"} {
+		"ai_vision", "ai_auto_delete", "ai_auto_ban", "video_transcode"} {
 		v := "0"
 		if r.FormValue(k) == "1" {
 			v = "1"
@@ -365,11 +421,20 @@ func AdminSettingsSave(w http.ResponseWriter, r *http.Request) {
 			_ = models.SetSetting("theme_bg", "")
 		}
 	}
+	auditLog(r, "settings_save", "", strings.Join(keysOf(vals), ","))
 	if isAJAX(r) {
 		okJSON(w, nil)
 		return
 	}
 	http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
+}
+
+func keysOf(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }
 
 // safeBackgroundURL 校验背景图地址：仅允许本站上传目录或 HTTPS 外链，
@@ -870,6 +935,7 @@ func AdminReportHandle(w http.ResponseWriter, r *http.Request) {
 	_, _ = database.DB.Exec("UPDATE reports SET status=1, ai_result=? WHERE id=?", "人工处理: "+action, id)
 	_, _ = database.DB.Exec("INSERT INTO ai_logs(post_id,action,reason,created_at) VALUES(?,?,?,?)",
 		postID, action, "管理员人工处理", models.Now())
+	auditLog(r, "report_handle", int64ToStr(id), action)
 	http.Redirect(w, r, "/admin/reports", http.StatusSeeOther)
 }
 
@@ -882,7 +948,8 @@ func AdminUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := database.DB.Query(`
 		SELECT u.id, u.username, u.email, u.status, IFNULL(u.created_at,''),
-		       (SELECT COUNT(1) FROM posts p WHERE p.user_id=u.id)
+		       (SELECT COUNT(1) FROM posts p WHERE p.user_id=u.id),
+		       IFNULL(u.school,''), IFNULL(u.school_verified,0)
 		FROM users u ORDER BY u.id DESC LIMIT 500`)
 	if err != nil {
 		http.Error(w, "查询失败", http.StatusInternalServerError)
@@ -890,17 +957,20 @@ func AdminUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	type row struct {
-		ID        int64
-		Username  string
-		Email     string
-		Status    int64
-		CreatedAt string
-		Posts     int64
+		ID             int64
+		Username       string
+		Email          string
+		Status         int64
+		CreatedAt      string
+		Posts          int64
+		School         string
+		SchoolVerified int64
 	}
 	var users []row
 	for rows.Next() {
 		var it row
-		_ = rows.Scan(&it.ID, &it.Username, &it.Email, &it.Status, &it.CreatedAt, &it.Posts)
+		_ = rows.Scan(&it.ID, &it.Username, &it.Email, &it.Status, &it.CreatedAt, &it.Posts,
+			&it.School, &it.SchoolVerified)
 		users = append(users, it)
 	}
 	Render(w, r, "admin_layout.html", "pg_admin_users", map[string]any{"users": users})
@@ -924,6 +994,7 @@ func AdminUserStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "操作失败", http.StatusInternalServerError)
 		return
 	}
+	auditLog(r, "user_status", int64ToStr(id), fmt.Sprintf("status=%d", status))
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
 
@@ -980,12 +1051,28 @@ func AdminUserDelete(w http.ResponseWriter, r *http.Request) {
 	_, _ = database.DB.Exec("DELETE FROM user_prefs WHERE user_id=?", id)
 	_, _ = database.DB.Exec("DELETE FROM user_cards WHERE user_id=?", id)
 	_, _ = database.DB.Exec("DELETE FROM password_resets WHERE user_id=?", id)
+	// 清理该账号上传但未绑定帖子的媒体文件与归属记录。
+	if rows, err := database.DB.Query("SELECT path FROM media_uploads WHERE user_id=?", id); err == nil {
+		var paths []string
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) == nil {
+				paths = append(paths, p)
+			}
+		}
+		rows.Close()
+		for _, p := range paths {
+			util.RemoveUpload(p)
+		}
+	}
+	_, _ = database.DB.Exec("DELETE FROM media_uploads WHERE user_id=?", id)
 	if _, err := database.DB.Exec("DELETE FROM users WHERE id=?", id); err == nil {
 		util.RemoveAvatar(avatar) // 用户删除后清理头像文件
 		for _, pid := range affected {
 			recountComments(pid)
 		}
 	}
+	auditLog(r, "user_delete", int64ToStr(id), u.Username)
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
 
@@ -1099,9 +1186,21 @@ func AdminNotices(w http.ResponseWriter, r *http.Request) {
 		}
 		rows.Close()
 	}
+	var polls []map[string]any
+	if rows, err := database.DB.Query(
+		"SELECT id,IFNULL(question,''),IFNULL(active,1),IFNULL(created_at,'') FROM polls ORDER BY id DESC LIMIT 50"); err == nil {
+		for rows.Next() {
+			var id, active int64
+			var question, createdAt string
+			_ = rows.Scan(&id, &question, &active, &createdAt)
+			polls = append(polls, map[string]any{"id": id, "question": question, "active": active, "created_at": createdAt})
+		}
+		rows.Close()
+	}
 	Render(w, r, "admin_layout.html", "pg_admin_notices", map[string]any{
 		"notices": notices, "topics": listTopics(),
 		"rules": models.GetSetting("community_rules"),
+		"polls": polls,
 	})
 }
 
@@ -1128,6 +1227,24 @@ func AdminNoticesSave(w http.ResponseWriter, r *http.Request) {
 		_, _ = database.DB.Exec("DELETE FROM topics WHERE id=?", formInt64(r, "id"))
 	case "rules_save":
 		_ = models.SetSetting("community_rules", util.StripHTML(r.FormValue("rules")))
+	case "poll_create":
+		question := util.StripHTML(r.FormValue("question"))
+		var opts []string
+		for _, line := range strings.Split(r.FormValue("options"), "\n") {
+			if line = util.StripHTML(line); line != "" && len([]rune(line)) <= 60 {
+				opts = append(opts, line)
+			}
+		}
+		if question != "" && len([]rune(question)) <= 100 && len(opts) >= 2 && len(opts) <= 10 {
+			b, _ := json.Marshal(opts)
+			_, _ = database.DB.Exec("UPDATE polls SET active=0")
+			_, _ = database.DB.Exec("INSERT INTO polls(question,options,active,created_at) VALUES(?,?,1,?)",
+				question, string(b), models.Now())
+			auditLog(r, "poll_create", question, "")
+		}
+	case "poll_close":
+		_, _ = database.DB.Exec("UPDATE polls SET active=0 WHERE id=?", formInt64(r, "id"))
+		auditLog(r, "poll_close", r.FormValue("id"), "")
 	}
 	http.Redirect(w, r, "/admin/notices", http.StatusSeeOther)
 }
@@ -1368,6 +1485,7 @@ func AdminPluginUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	auditLog(r, "plugin_install", "", fmt.Sprintf("%d bytes", len(data)))
 	http.Redirect(w, r, "/admin/plugins", http.StatusSeeOther)
 }
 
@@ -1395,6 +1513,7 @@ func AdminPluginToggle(w http.ResponseWriter, r *http.Request) {
 		plugin.UnloadApp(p.Dir)
 	}
 	ReloadTemplates() // 插件可能带有模板覆盖
+	auditLog(r, "plugin_toggle", p.Name, fmt.Sprintf("on=%v", on))
 	http.Redirect(w, r, "/admin/plugins", http.StatusSeeOther)
 }
 
@@ -1415,6 +1534,7 @@ func AdminPluginDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ReloadTemplates()
+	auditLog(r, "plugin_delete", p.Name, "")
 	http.Redirect(w, r, "/admin/plugins", http.StatusSeeOther)
 }
 

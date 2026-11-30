@@ -21,13 +21,30 @@ var (
 	rateMu          sync.Mutex
 	rateMap         = map[string]rateEntry{}
 	lastRateCleanup time.Time
+
+	sharedRateMu sync.RWMutex
+	sharedRate   func(key string, limit int, window time.Duration) bool
 )
+
+// SetSharedRateLimiter 注册多实例共享限流器（由 main 在启用
+// CLEARLOVE_SHARED_RATE_LIMIT 时注入数据库实现）。
+func SetSharedRateLimiter(fn func(key string, limit int, window time.Duration) bool) {
+	sharedRateMu.Lock()
+	sharedRate = fn
+	sharedRateMu.Unlock()
+}
 
 // RateAllow 判断 key 在 window 内是否未超过 limit 次。
 // limit <= 0 表示不限制。超过限制返回 false，调用方应返回 429。
 func RateAllow(key string, limit int, window time.Duration) bool {
 	if limit <= 0 || window <= 0 {
 		return true
+	}
+	sharedRateMu.RLock()
+	shared := sharedRate
+	sharedRateMu.RUnlock()
+	if shared != nil {
+		return shared(key, limit, window)
 	}
 	if len(key) > 256 {
 		key = key[:256] // 防止超长用户名/伪造 key 把限流表撑爆

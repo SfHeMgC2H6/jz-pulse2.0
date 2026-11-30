@@ -40,13 +40,31 @@
   <div class="stat card"><span class="stat-num">{{.comments}}</span><span class="stat-label">评论总数</span></div>
   <div class="stat card"><span class="stat-num {{if gt .reports 0}}warn{{end}}">{{.reports}}</span><span class="stat-label">待处理举报</span></div>
 </div>
+<div class="grid2">
+  <div class="card">
+    <h3>近 7 天趋势</h3>
+    <div class="table-scroll"><table class="table">
+      <thead><tr><th>日期</th><th>帖子</th><th>评论</th><th>新用户</th></tr></thead>
+      <tbody>{{range .daily}}<tr><td>{{.Day}}</td><td>{{.Posts}}</td><td>{{.Comments}}</td><td>{{.Users}}</td></tr>{{end}}</tbody>
+    </table></div>
+  </div>
+  <div class="card">
+    <h3>热门帖子</h3>
+    <div class="table-scroll"><table class="table">
+      <thead><tr><th>帖子</th><th>赞</th><th>评论</th></tr></thead>
+      <tbody>{{range .topPosts}}<tr><td><a href="/post/{{.ID}}">{{.Nickname}}：{{.Content}}</a></td><td>{{.Likes}}</td><td>{{.Comments}}</td></tr>{{else}}<tr><td colspan="3" class="empty">暂无数据</td></tr>{{end}}</tbody>
+    </table></div>
+  </div>
+</div>
 <div class="card">
   <h3>快捷操作</h3>
   <div class="btn-row">
     <a class="btn btn-ghost" href="/admin/posts">帖子管理</a>
+    <a class="btn btn-ghost" href="/admin/comments">评论管理</a>
     <a class="btn btn-ghost" href="/admin/reports">处理举报</a>
+    <a class="btn btn-ghost" href="/admin/bans">封禁管理</a>
     <a class="btn btn-ghost" href="/admin/settings">网站设置</a>
-    <a class="btn btn-ghost" href="/admin/settings#ai">AI 接入</a>
+    <a class="btn btn-ghost" href="/admin/backup">备份恢复</a>
   </div>
 </div>
 {{.admin_dashboard_after}}
@@ -179,8 +197,11 @@
   <div class="card">
     <h3>其他</h3>
     <label>检查更新接口地址<input type="text" name="update_url" value="{{.s.update_url}}"></label>
+    <label>更新签名公钥（Ed25519 十六进制，可选；填写后强制验签）<input type="text" name="update_pubkey" value="{{.s.update_pubkey}}" maxlength="64"></label>
     <label>插件商店云端地址<input type="text" name="cloud_api" value="{{.s.cloud_api}}" placeholder="https://clearlove.kazx.top"></label>
     <p class="muted">插件商店从该地址拉取插件市场数据，默认使用官方云端（https://clearlove.kazx.top）。</p>
+    <label>CDN 前缀（可选，配置后 /uploads/ 自动 301 到 CDN）<input type="text" name="cdn_base" value="{{.s.cdn_base}}" placeholder="https://cdn.example.com"></label>
+    <label class="check-row"><input type="checkbox" name="video_transcode" value="1" {{if eq .s.video_transcode "1"}}checked{{end}}> 上传视频自动转码为 720p MP4（服务器需安装 ffmpeg）</label>
     <label>管理员专享昵称（多个用逗号或换行分隔）
       <textarea name="admin_nicknames" rows="3" placeholder="例如：官方, 管理员, ClearLove">{{.s.admin_nicknames}}</textarea>
     </label>
@@ -349,7 +370,7 @@
 <div class="card table-card">
   <div class="table-scroll">
     <table class="table">
-      <thead><tr><th>ID</th><th>用户名</th><th>邮箱</th><th>帖子数</th><th>状态</th><th>注册时间</th><th>操作</th></tr></thead>
+      <thead><tr><th>ID</th><th>用户名</th><th>邮箱</th><th>帖子数</th><th>学校 / 认证</th><th>状态</th><th>注册时间</th><th>操作</th></tr></thead>
       <tbody>
       {{range .users}}
       <tr>
@@ -357,6 +378,15 @@
         <td><a href="/u/{{.ID}}" target="_blank">{{.Username}}</a></td>
         <td>{{.Email}}</td>
         <td>{{.Posts}}</td>
+        <td>
+          <form method="post" action="/admin/users/school" class="inline-form">
+            <input type="hidden" name="_csrf" value="{{$.csrf}}">
+            <input type="hidden" name="id" value="{{.ID}}">
+            <input type="text" name="school" value="{{.School}}" maxlength="40" placeholder="学校" style="width:8em">
+            <label class="check-row"><input type="checkbox" name="verified" value="1" {{if eq .SchoolVerified 1}}checked{{end}}> 认证</label>
+            <button class="mini-btn" type="submit">保存</button>
+          </form>
+        </td>
         <td>{{if eq .Status 1}}<span class="tag ok">正常</span>{{else}}<span class="tag warn">已禁用</span>{{end}}</td>
         <td class="mono">{{datefmt .CreatedAt}}</td>
         <td class="ops">
@@ -378,7 +408,7 @@
           </form>
         </td>
       </tr>
-      {{else}}<tr><td colspan="7" class="empty">暂无用户</td></tr>{{end}}
+      {{else}}<tr><td colspan="8" class="empty">暂无用户</td></tr>{{end}}
       </tbody>
     </table>
   </div>
@@ -480,6 +510,25 @@
   </div>
 </div>
 
+<div class="card">
+  <h3>站内投票</h3>
+  <form method="post" action="/admin/notices">
+    <input type="hidden" name="_csrf" value="{{.csrf}}">
+    <input type="hidden" name="op" value="poll_create">
+    <label>问题<input type="text" name="question" maxlength="100" required></label>
+    <label>选项（每行一个，2-10 项）<textarea name="options" rows="4" required></textarea></label>
+    <button class="btn btn-primary" type="submit">发起投票</button>
+  </form>
+  <ul class="simple-list">
+    {{range .polls}}
+    <li><div><b>{{.question}}</b><small>{{if eq .active 1}}进行中{{else}}已结束{{end}}</small></div>
+      {{if eq .active 1}}<form method="post" action="/admin/notices" class="inline-form">
+        <input type="hidden" name="_csrf" value="{{$.csrf}}"><input type="hidden" name="op" value="poll_close"><input type="hidden" name="id" value="{{.id}}">
+        <button class="mini-btn" type="submit">结束投票</button></form>{{end}}
+    </li>
+    {{else}}<li class="empty">暂无投票</li>{{end}}
+  </ul>
+</div>
 <div class="grid2-cards">
   <div class="card">
     <h3>话题管理</h3>

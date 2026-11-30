@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -150,6 +151,37 @@ func VerifySessionRoleVersion(val, role string) (int64, int64, bool) {
 func VerifySession(val string) (int64, bool) {
 	uid, _, ok := VerifySessionRoleVersion(val, SessionRoleUser)
 	return uid, ok
+}
+
+// ============ 邮件退订令牌 ============
+
+// UnsubscribeToken 生成邮件退订链接的一次性令牌（HMAC 防伪造）。
+func UnsubscribeToken(uid int64) string {
+	if uid <= 0 || config.Cfg.Secret == "" {
+		return ""
+	}
+	payload := strconv.FormatInt(uid, 10)
+	mac := hmac.New(sha256.New, []byte(config.Cfg.Secret+"|clearlove-unsubscribe"))
+	mac.Write([]byte(payload))
+	return payload + "." + hex.EncodeToString(mac.Sum(nil))
+}
+
+// ParseUnsubscribeToken 校验退订令牌，返回用户 ID。
+func ParseUnsubscribeToken(token string) (int64, bool) {
+	parts := strings.SplitN(strings.TrimSpace(token), ".", 2)
+	if len(parts) != 2 || config.Cfg.Secret == "" {
+		return 0, false
+	}
+	uid, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || uid <= 0 {
+		return 0, false
+	}
+	mac := hmac.New(sha256.New, []byte(config.Cfg.Secret+"|clearlove-unsubscribe"))
+	mac.Write([]byte(parts[0]))
+	if !hmac.Equal([]byte(hex.EncodeToString(mac.Sum(nil))), []byte(parts[1])) {
+		return 0, false
+	}
+	return uid, true
 }
 
 // ============ 路径与远程地址安全 ============
@@ -628,6 +660,15 @@ func RemoveAvatar(urlPath string) {
 		return
 	}
 	_ = os.Remove(filepath.Join(config.Cfg.UploadDir, "avatars", name))
+}
+
+// UploadPath 把 /uploads/... 的公开路径映射为磁盘路径；非法路径返回 false。
+func UploadPath(urlPath string) (string, bool) {
+	if !IsMediaPath(urlPath) {
+		return "", false
+	}
+	rel := strings.TrimPrefix(urlPath, "/uploads/")
+	return filepath.Join(config.Cfg.UploadDir, filepath.FromSlash(rel)), true
 }
 
 // RemoveUpload 删除一个帖子媒体文件（medias.path 形如 /uploads/<日期>/<名>）。

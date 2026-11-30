@@ -8,16 +8,23 @@
 package plugin
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/dop251/goja"
 
 	"clearlove/internal/database"
 )
+
+// pluginDBTimeout 单次插件数据库调用的硬超时。
+// 即使 SQLite 连接池被占满，插件也会在超时后收到错误，
+// 而不是永久阻塞插件 Worker 与站点请求。
+const pluginDBTimeout = 5 * time.Second
 
 const maxQueryRows = 1000
 
@@ -305,7 +312,9 @@ func (rt *jsRuntime) dbQuery(call goja.FunctionCall) (any, error) {
 	if database.DB == nil {
 		return nil, errors.New("数据库未连接")
 	}
-	return queryMaps(database.DB, sqlText, args[1:])
+	ctx, cancel := context.WithTimeout(context.Background(), pluginDBTimeout)
+	defer cancel()
+	return queryMapsCtx(ctx, database.DB, sqlText, args[1:])
 }
 
 func (rt *jsRuntime) dbGet(call goja.FunctionCall) (any, error) {
@@ -323,7 +332,9 @@ func (rt *jsRuntime) dbGet(call goja.FunctionCall) (any, error) {
 	if database.DB == nil {
 		return nil, errors.New("数据库未连接")
 	}
-	rows, err := queryMaps(database.DB, sqlText, args[1:])
+	ctx, cancel := context.WithTimeout(context.Background(), pluginDBTimeout)
+	defer cancel()
+	rows, err := queryMapsCtx(ctx, database.DB, sqlText, args[1:])
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +359,9 @@ func (rt *jsRuntime) dbExec(call goja.FunctionCall) (any, error) {
 	if database.DB == nil {
 		return nil, errors.New("数据库未连接")
 	}
-	return execResult(database.DB, sqlText, args[1:])
+	ctx, cancel := context.WithTimeout(context.Background(), pluginDBTimeout)
+	defer cancel()
+	return execResultCtx(ctx, database.DB, sqlText, args[1:])
 }
 
 // dbTx 事务：clv.db.tx(function (tx) { tx.exec(...); tx.get(...); })
@@ -363,10 +376,13 @@ func (rt *jsRuntime) dbTx(call goja.FunctionCall) (any, error) {
 	if database.DB == nil {
 		return nil, errors.New("数据库未连接")
 	}
-	tx, err := database.DB.Begin()
+	txCtx, txCancel := context.WithTimeout(context.Background(), pluginDBTimeout)
+	tx, err := database.DB.BeginTx(txCtx, nil)
 	if err != nil {
+		txCancel()
 		return nil, fmt.Errorf("开启事务失败: %w", err)
 	}
+	defer txCancel()
 	txObj := rt.vm.NewObject()
 	_ = txObj.Set("exec", rt.jsFn(func(c goja.FunctionCall) (any, error) {
 		a := argsOf(c)
@@ -377,7 +393,7 @@ func (rt *jsRuntime) dbTx(call goja.FunctionCall) (any, error) {
 		if !rt.sqlAllowed(s) {
 			return nil, rt.sqlDeniedErr(s)
 		}
-		return execResult(tx, s, a[1:])
+		return execResultCtx(txCtx, tx, s, a[1:])
 	}))
 	_ = txObj.Set("get", rt.jsFn(func(c goja.FunctionCall) (any, error) {
 		a := argsOf(c)
@@ -388,7 +404,7 @@ func (rt *jsRuntime) dbTx(call goja.FunctionCall) (any, error) {
 		if !rt.sqlAllowed(s) {
 			return nil, rt.sqlDeniedErr(s)
 		}
-		rows, err := queryMaps(tx, s, a[1:])
+		rows, err := queryMapsCtx(txCtx, tx, s, a[1:])
 		if err != nil {
 			return nil, err
 		}
@@ -406,7 +422,7 @@ func (rt *jsRuntime) dbTx(call goja.FunctionCall) (any, error) {
 		if !rt.sqlAllowed(s) {
 			return nil, rt.sqlDeniedErr(s)
 		}
-		return queryMaps(tx, s, a[1:])
+		return queryMapsCtx(txCtx, tx, s, a[1:])
 	}))
 
 	v, err := fn(goja.Undefined(), txObj)
@@ -553,6 +569,56 @@ func queryMaps(q sqlQuerier, sqlText string, args []any) ([]map[string]any, erro
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+type ctxQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+type ctxExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func queryMapsCtx(ctx context.Context, q ctxQuerier, sqlText string, args []any) ([]map[string]any, error) {
+	rows, err := q.QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, 16)
+	for rows.Next() {
+		if len(out) >= maxQueryRows {
+			return nil, fmt.Errorf("查询结果超过 %d 行上限，请加 LIMIT", maxQueryRows)
+		}
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		m := make(map[string]any, len(cols))
+		for i, c := range cols {
+			m[c] = normalizeSQLValue(vals[i])
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func execResultCtx(ctx context.Context, e ctxExecer, sqlText string, args []any) (map[string]any, error) {
+	res, err := e.ExecContext(ctx, sqlText, args...)
+	if err != nil {
+		return nil, err
+	}
+	lastID, _ := res.LastInsertId()
+	affected, _ := res.RowsAffected()
+	return map[string]any{"lastId": lastID, "rowsAffected": affected}, nil
 }
 
 func execResult(e sqlExecer, sqlText string, args []any) (map[string]any, error) {

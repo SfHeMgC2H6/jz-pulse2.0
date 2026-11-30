@@ -36,6 +36,16 @@ var tmplFuncs template.FuncMap
 // StaticFS 嵌入式静态资源（由 main 注入）
 var StaticFS fs.FS
 
+// translator 轻量模板翻译器：模板调用 {{.T.Do "中文" "English"}}。
+type translator struct{ lang string }
+
+func (t translator) Do(zh, en string) string {
+	if t.lang == "en" {
+		return en
+	}
+	return zh
+}
+
 // webTemplatesFS 内嵌模板源（插件覆盖时用于重新解析）
 var (
 	webTemplatesFS  embed.FS
@@ -180,6 +190,21 @@ func Render(w http.ResponseWriter, r *http.Request, layout, page string, data ma
 		prefs = models.GetPrefs(u.ID)
 	}
 	data["prefs"] = prefs
+	data["lang"] = prefs.Lang
+	// 轻量双语：模板中用 {{.T.Do "中文" "English"}}，按用户偏好切换。
+	data["T"] = translator{lang: prefs.Lang}
+	data["unreadMessages"] = int64(0)
+	if u != nil {
+		data["unreadMessages"] = unreadMessageCount(u.ID)
+		data["myBadges"] = DisplayUserBadges(u)
+	}
+	// Open Graph 默认值（帖子详情等页面可覆盖）
+	if _, ok := data["ogTitle"]; !ok {
+		data["ogTitle"] = data["site"]
+	}
+	if _, ok := data["ogDesc"]; !ok {
+		data["ogDesc"] = "记录校园里的每一份心动"
+	}
 	// 后台布局依赖 .admin 渲染侧边菜单与管理条，必须在此统一注入
 	if a := CurrentAdmin(r); a != nil {
 		data["admin"] = a

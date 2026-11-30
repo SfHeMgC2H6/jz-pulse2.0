@@ -49,7 +49,12 @@ func APIListPosts(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 30 {
 		limit = 10
 	}
-	posts := fetchCards(before, limit, r.URL.Query().Get("topic"))
+	var posts []Card
+	if r.URL.Query().Get("sort") == "hot" {
+		posts = hotCards(30)
+	} else {
+		posts = fetchCards(before, limit, r.URL.Query().Get("topic"))
+	}
 	// filter.post.visible 同样作用于列表，避免插件隐藏的内容仍出现在瀑布流。
 	if plugin.HasApps() && len(posts) > 0 {
 		visible := posts[:0]
@@ -70,7 +75,14 @@ func APIGetPost(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "帖子不存在或不可见")
 		return
 	}
-	okJSON(w, map[string]any{"post": singleCard(id), "comments": allComments(id)})
+	comments, cursor, total, hasMore := commentPage(id, 0, commentPageSize)
+	okJSON(w, map[string]any{
+		"post":           singleCard(id),
+		"comments":       comments,
+		"comment_total":  total,
+		"comment_cursor": cursor,
+		"comment_more":   hasMore,
+	})
 }
 
 // APILike 点赞/取消点赞（匿名可用，按浏览器指纹去重）
@@ -194,8 +206,9 @@ func APIComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	postID := formInt64(r, "post_id")
+	parentID := formInt64(r, "parent_id")
 	content := plugin.ApplyFilterStr("filter.content", util.StripHTML(r.FormValue("content")))
-	cid, errMsg := addComment(postID, util.StripHTML(r.FormValue("nickname")), content, util.FingerprintOf(r), CurrentUser(r))
+	cid, errMsg := addComment(postID, parentID, util.StripHTML(r.FormValue("nickname")), content, util.FingerprintOf(r), CurrentUser(r))
 	if errMsg != "" {
 		fail(w, 400, errMsg)
 		return
@@ -278,6 +291,13 @@ func APICreatePost(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "媒体路径不合法")
 			return
 		}
+		// 只能挂载自己通过 /api/v1/upload 上传、且尚未绑定到其它帖子的媒体。
+		if models.QueryInt(
+			"SELECT COUNT(1) FROM media_uploads WHERE path=? AND user_id=? AND IFNULL(post_id,0)=0",
+			p, userIDOf(u)) == 0 {
+			fail(w, 400, "媒体未上传或不属于当前账号，请重新上传")
+			return
+		}
 	}
 	// AI 预审（含图片，需多模态模型；失败按 ai_precheck_fail 策略：open 放行 / closed 拦截）
 	if models.GetSetting("ai_precheck") == "1" {
@@ -325,11 +345,13 @@ func APICreatePost(w http.ResponseWriter, r *http.Request) {
 	for _, p := range body.Images {
 		if util.IsMediaPath(p) {
 			_, _ = database.DB.Exec("INSERT INTO medias(post_id,type,path,created_at) VALUES(?,?,?,?)", pid, "image", p, models.Now())
+			_, _ = database.DB.Exec("UPDATE media_uploads SET post_id=? WHERE path=? AND user_id=?", pid, p, userIDOf(u))
 		}
 	}
 	for _, p := range body.Videos {
 		if util.IsMediaPath(p) {
 			_, _ = database.DB.Exec("INSERT INTO medias(post_id,type,path,created_at) VALUES(?,?,?,?)", pid, "video", p, models.Now())
+			_, _ = database.DB.Exec("UPDATE media_uploads SET post_id=? WHERE path=? AND user_id=?", pid, p, userIDOf(u))
 		}
 	}
 	plugin.Emit("post_created", map[string]any{"post_id": pid, "nickname": nickname, "content": content})
@@ -363,6 +385,9 @@ func APIUpload(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasPrefix(fh.Header.Get("Content-Type"), "video/"):
 		path, err = util.SaveVideo(fh)
+		if err == nil {
+			path, _ = maybeTranscodeVideo(path)
+		}
 	default:
 		path, err = util.SaveImage(fh)
 	}
@@ -370,5 +395,15 @@ func APIUpload(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
+	// 记录上传归属：发帖时只能挂载自己上传的媒体，避免知道他人文件名后删他人文件。
+	owner := int64(0)
+	if u := CurrentUser(r); u != nil {
+		owner = u.ID
+	}
+	mediaSQL := "INSERT INTO media_uploads(user_id,path,post_id,created_at) VALUES(?,?,0,?) ON CONFLICT(path) DO NOTHING"
+	if database.Driver == "mysql" {
+		mediaSQL = "INSERT IGNORE INTO media_uploads(user_id,path,post_id,created_at) VALUES(?,?,0,?)"
+	}
+	_, _ = database.DB.Exec(mediaSQL, owner, path, models.Now())
 	okJSON(w, map[string]any{"url": path})
 }

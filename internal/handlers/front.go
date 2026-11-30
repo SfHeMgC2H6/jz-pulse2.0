@@ -236,7 +236,7 @@ func fetchCards(before int64, limit int, topic string) []Card {
 	}
 	// 批量查每帖最新4条评论（倒序取前4再反转）
 	crows, err := database.DB.Query(
-		"SELECT post_id,IFNULL(nickname,'匿名'),IFNULL(content,''),IFNULL(created_at,'') FROM comments WHERE status=1 AND post_id IN ("+ph+") ORDER BY post_id, id DESC", args...)
+		"SELECT post_id,IFNULL(nickname,'匿名'),IFNULL(content,''),IFNULL(created_at,'') FROM comments WHERE status=1 AND IFNULL(parent_id,0)=0 AND post_id IN ("+ph+") ORDER BY post_id, id DESC", args...)
 	if err == nil {
 		defer crows.Close()
 		counts := map[int64]int{}
@@ -321,11 +321,28 @@ func PostDetail(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	comments, cursor, total, hasMore := commentPage(id, 0, commentPageSize)
+	desc := []rune(strings.TrimSpace(card.Content))
+	if len(desc) > 80 {
+		desc = append(desc[:80], '…')
+	}
+	ogImage := ""
+	if len(card.Images) > 0 {
+		ogImage = card.Images[0]
+	}
 	data := map[string]any{
-		"post":     *card,
-		"comments": allComments(id),
-		"canEdit":  (u != nil && u.ID == card.UserID) || (a != nil && a.HasPerm(models.PermPosts)),
-		"rules":    models.GetSetting("community_rules"),
+		"post":          *card,
+		"comments":      comments,
+		"commentTotal":  total,
+		"commentCursor": cursor,
+		"commentMore":   hasMore,
+		"canEdit":       (u != nil && u.ID == card.UserID) || (a != nil && a.HasPerm(models.PermPosts)),
+		"rules":         models.GetSetting("community_rules"),
+		"ogTitle":       card.Nickname + " · " + string(desc),
+		"ogDesc":        string(desc),
+		"ogImage":       ogImage,
+		"favorited":     u != nil && isFavorited(u.ID, id),
+		"favoriteCount": favoriteCount(id),
 	}
 	Render(w, r, "layout.html", "pg_detail", data)
 }
@@ -375,32 +392,9 @@ func singleCard(id int64) *Card {
 		}
 		rows.Close()
 	}
-	c.Comments = nil
-	for _, cm := range allComments(id) {
-		c.Comments = append(c.Comments, CommentItem{
-			Nickname: cm["nickname"].(string), Content: cm["content"].(string), CreatedAt: cm["created_at"].(string),
-		})
-	}
+	c.Comments = latestComments(id, 4)
 	applyCardFilter(c)
 	return c
-}
-
-// allComments 帖子全部可见评论（正序）
-func allComments(postID int64) []map[string]any {
-	out := []map[string]any{}
-	rows, err := database.DB.Query(
-		"SELECT IFNULL(nickname,'匿名'),IFNULL(content,''),IFNULL(created_at,'') FROM comments WHERE post_id=? AND status=1 ORDER BY id", postID)
-	if err != nil {
-		return out
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var n, c, t string
-		if rows.Scan(&n, &c, &t) == nil {
-			out = append(out, map[string]any{"nickname": n, "content": c, "created_at": t})
-		}
-	}
-	return out
 }
 
 // ComposePage 发帖页
@@ -542,6 +536,7 @@ func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, err.Error())
 			return
 		}
+		p, _ = maybeTranscodeVideo(p)
 		savedPaths = append(savedPaths, p)
 		media = append(media, struct {
 			typ  string
@@ -588,6 +583,9 @@ func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	for _, m := range media {
 		_, _ = database.DB.Exec(
 			"INSERT INTO medias(post_id,type,path,created_at) VALUES(?,?,?,?)", pid, m.typ, m.path, models.Now())
+		_, _ = database.DB.Exec(
+			"INSERT INTO media_uploads(user_id,path,post_id,created_at) VALUES(?,?,?,?)",
+			userIDOf(user), m.path, pid, models.Now())
 	}
 	plugin.Emit("post_created", map[string]any{"post_id": pid, "nickname": nickname, "content": content})
 	postnotify.NewPost(pid, userIDOf(user), nickname, content)
@@ -642,8 +640,8 @@ func toggleLike(postID int64, fp string) (int64, bool) {
 	return n, liked
 }
 
-// addComment 发表评论
-func addComment(postID int64, nickname, content, fp string, u *models.User) (int64, string) {
+// addComment 发表评论（parentID 为 0 表示顶层评论）。
+func addComment(postID, parentID int64, nickname, content, fp string, u *models.User) (int64, string) {
 	content = util.StripHTML(content)
 	if content == "" || len([]rune(content)) > 500 {
 		return 0, "评论需为 1-500 字"
@@ -651,6 +649,7 @@ func addComment(postID int64, nickname, content, fp string, u *models.User) (int
 	if models.QueryInt("SELECT COUNT(1) FROM posts WHERE id=? AND status=1", postID) == 0 {
 		return 0, "帖子不存在或不可见"
 	}
+	parentID = resolveCommentParent(postID, parentID)
 	// AI 评论预审（失败按 ai_precheck_fail 策略：open 放行 / closed 拦截）
 	if models.GetSetting("ai_precheck") == "1" {
 		bad, reason, err := ai.Moderate(content, nil)
@@ -670,14 +669,15 @@ func addComment(postID int64, nickname, content, fp string, u *models.User) (int
 		nickname = string([]rune(nickname)[:20])
 	}
 	res, err := database.DB.Exec(
-		"INSERT INTO comments(post_id,user_id,nickname,content,ip,fingerprint,created_at) VALUES(?,?,?,?,?,?,?)",
-		postID, userIDOf(u), nickname, content, "", fp, models.Now())
+		"INSERT INTO comments(post_id,user_id,parent_id,nickname,content,ip,fingerprint,created_at) VALUES(?,?,?,?,?,?,?,?)",
+		postID, userIDOf(u), parentID, nickname, content, "", fp, models.Now())
 	if err != nil {
 		return 0, "评论失败，请稍后重试"
 	}
 	cid, _ := res.LastInsertId()
 	recountComments(postID)
 	addCommentEvent(postID, nickname, content, userIDOf(u))
+	notifyMentions(postID, userIDOf(u), nickname, content)
 	plugin.Emit("comment_created", map[string]any{"post_id": postID, "content": content})
 	return cid, ""
 }
@@ -817,6 +817,7 @@ func deletePostCascade(id int64) {
 	for _, t := range []string{"comments", "medias", "likes", "reports", "coin_tips"} {
 		_, _ = database.DB.Exec("DELETE FROM "+t+" WHERE post_id=?", id)
 	}
+	_, _ = database.DB.Exec("DELETE FROM media_uploads WHERE post_id=?", id)
 	_, _ = database.DB.Exec("DELETE FROM posts WHERE id=?", id)
 }
 
@@ -904,13 +905,19 @@ func Profile(w http.ResponseWriter, r *http.Request) {
 		p.Badges = models.DisplayBadges(int64(p.IsAdmin), p.BadgesRaw)
 		posts = append(posts, p)
 	}
+	isSelf := self != nil && self.ID == uid
 	Render(w, r, "layout.html", "pg_profile", map[string]any{
 		"owner": u, "posts": posts,
 		"ownerLevel": models.LevelForExp(u.Exp),
 		"card":       models.GetCard(uid),
-		"self":       self != nil && self.ID == uid, "admin": a != nil,
-		"err": r.URL.Query().Get("err"),
-		"pw":  r.URL.Query().Get("pw") == "1",
+		"self":       isSelf, "admin": a != nil,
+		"following":      !isSelf && isFollowing(userIDOf(self), uid),
+		"followers":      followerCount(uid),
+		"followingCount": followingCount(uid),
+		"userBadges":     DisplayUserBadges(u),
+		"canMessage":     self != nil && !isSelf,
+		"err":            r.URL.Query().Get("err"),
+		"pw":             r.URL.Query().Get("pw") == "1",
 	})
 }
 

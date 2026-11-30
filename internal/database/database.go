@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS users (
 	coin_tenths {I} DEFAULT 0, coin_day VARCHAR(10) DEFAULT '',
 	coin_tip_day VARCHAR(10) DEFAULT '', coin_tip_exp {I} DEFAULT 0,
 	session_version {I} DEFAULT 0,
+	badges VARCHAR(512) DEFAULT '', school VARCHAR(80) DEFAULT '', school_verified {I} DEFAULT 0,
 	created_at VARCHAR(40)
 );
 CREATE TABLE IF NOT EXISTS posts (
@@ -104,7 +105,8 @@ CREATE TABLE IF NOT EXISTS medias (
 	id {PK}, post_id {I} DEFAULT 0, type VARCHAR(10) DEFAULT 'image', path VARCHAR(255) DEFAULT '', created_at VARCHAR(40)
 );
 CREATE TABLE IF NOT EXISTS comments (
-	id {PK}, post_id {I} DEFAULT 0, user_id {I} DEFAULT 0, nickname VARCHAR(64) DEFAULT '匿名',
+	id {PK}, post_id {I} DEFAULT 0, user_id {I} DEFAULT 0, parent_id {I} DEFAULT 0,
+	nickname VARCHAR(64) DEFAULT '匿名',
 	content {LT}, ip VARCHAR(64) DEFAULT '', fingerprint VARCHAR(128) DEFAULT '',
 	status {I} DEFAULT 1, ai_reviewed {I} DEFAULT 0, created_at VARCHAR(40)
 );
@@ -127,12 +129,13 @@ CREATE TABLE IF NOT EXISTS settings (k VARCHAR(64) PRIMARY KEY, v {LT});
 CREATE TABLE IF NOT EXISTS notices (id {PK}, title VARCHAR(128) DEFAULT '', content {LT}, created_at VARCHAR(40));
 CREATE TABLE IF NOT EXISTS apikeys (id {PK}, name VARCHAR(64) DEFAULT '', api_key VARCHAR(64) NOT NULL UNIQUE, status {I} DEFAULT 1, last_used VARCHAR(40) DEFAULT '', created_at VARCHAR(40));
 CREATE TABLE IF NOT EXISTS ai_logs (id {PK}, post_id {I} DEFAULT 0, action VARCHAR(16) DEFAULT '', reason {LT}, target VARCHAR(10) DEFAULT 'post', created_at VARCHAR(40));
-CREATE TABLE IF NOT EXISTS bans (id {PK}, btype VARCHAR(16) DEFAULT '', bvalue VARCHAR(128) DEFAULT '', created_at VARCHAR(40));
+CREATE TABLE IF NOT EXISTS bans (id {PK}, btype VARCHAR(16) DEFAULT '', bvalue VARCHAR(128) DEFAULT '', expires_at VARCHAR(40) DEFAULT '', created_at VARCHAR(40));
 CREATE TABLE IF NOT EXISTS verifications (id {PK}, email VARCHAR(128) NOT NULL, code VARCHAR(10) NOT NULL, expires VARCHAR(40));
 CREATE TABLE IF NOT EXISTS plugin_logs (id {PK}, plugin_slug VARCHAR(64) DEFAULT '', action VARCHAR(48) DEFAULT '', detail {LT}, duration_ms {I} DEFAULT 0, created_at VARCHAR(40));
 CREATE TABLE IF NOT EXISTS user_prefs (
 	user_id {I} PRIMARY KEY, theme VARCHAR(16) DEFAULT 'dark',
-	cols {I} DEFAULT 1, font_scale {I} DEFAULT 100, updated_at VARCHAR(40)
+	cols {I} DEFAULT 1, font_scale {I} DEFAULT 100, updated_at VARCHAR(40),
+	email_new_post {I} DEFAULT 1, email_comment {I} DEFAULT 1, lang VARCHAR(8) DEFAULT 'zh'
 );
 CREATE TABLE IF NOT EXISTS user_cards (
 	user_id {I} PRIMARY KEY, title VARCHAR(40) DEFAULT '', bio VARCHAR(200) DEFAULT '',
@@ -168,6 +171,41 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS password_resets (
 	id {PK}, user_id {I} DEFAULT 0, email VARCHAR(128) DEFAULT '',
 	token_hash VARCHAR(64) NOT NULL, expires VARCHAR(40), used {I} DEFAULT 0, created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS follows (
+	id {PK}, user_id {I} DEFAULT 0, target_id {I} DEFAULT 0, created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS favorites (
+	id {PK}, user_id {I} DEFAULT 0, post_id {I} DEFAULT 0, created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS messages (
+	id {PK}, from_user_id {I} DEFAULT 0, to_user_id {I} DEFAULT 0,
+	content {LT}, read_at VARCHAR(40) DEFAULT '', created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS audit_logs (
+	id {PK}, admin_id {I} DEFAULT 0, admin_name VARCHAR(64) DEFAULT '',
+	action VARCHAR(64) DEFAULT '', target VARCHAR(128) DEFAULT '', detail {LT},
+	ip VARCHAR(64) DEFAULT '', created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS media_uploads (
+	id {PK}, user_id {I} DEFAULT 0, path VARCHAR(255) NOT NULL UNIQUE,
+	post_id {I} DEFAULT 0, created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS shop_items (
+	id {PK}, name VARCHAR(64) DEFAULT '', description {LT}, cost_tenths {I} DEFAULT 0,
+	badge VARCHAR(64) DEFAULT '', enabled {I} DEFAULT 1, created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS shop_purchases (
+	id {PK}, user_id {I} DEFAULT 0, item_id {I} DEFAULT 0, cost_tenths {I} DEFAULT 0, created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS polls (
+	id {PK}, question VARCHAR(200) DEFAULT '', options {LT}, active {I} DEFAULT 1, created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS poll_votes (
+	id {PK}, poll_id {I} DEFAULT 0, user_id {I} DEFAULT 0, option_index {I} DEFAULT 0, created_at VARCHAR(40)
+);
+CREATE TABLE IF NOT EXISTS rate_limits (
+	k VARCHAR(200) PRIMARY KEY, count {I} DEFAULT 0, reset VARCHAR(40)
 );
 `
 
@@ -241,6 +279,14 @@ func Migrate() error {
 		"ALTER TABLE events ADD COLUMN actor VARCHAR(64) DEFAULT ''",
 		"ALTER TABLE events ADD COLUMN to_user_id " + aiType + " DEFAULT 0",
 		"ALTER TABLE events ADD COLUMN excerpt " + aiText,
+		"ALTER TABLE comments ADD COLUMN parent_id " + aiType + " DEFAULT 0",
+		"ALTER TABLE users ADD COLUMN badges VARCHAR(512) DEFAULT ''",
+		"ALTER TABLE users ADD COLUMN school VARCHAR(80) DEFAULT ''",
+		"ALTER TABLE users ADD COLUMN school_verified " + aiType + " DEFAULT 0",
+		"ALTER TABLE user_prefs ADD COLUMN email_new_post " + aiType + " DEFAULT 1",
+		"ALTER TABLE user_prefs ADD COLUMN email_comment " + aiType + " DEFAULT 1",
+		"ALTER TABLE user_prefs ADD COLUMN lang VARCHAR(8) DEFAULT 'zh'",
+		"ALTER TABLE bans ADD COLUMN expires_at VARCHAR(40) DEFAULT ''",
 	} {
 		_, _ = DB.Exec(stmt)
 	}
@@ -255,6 +301,12 @@ func Migrate() error {
 		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM coin_tips GROUP BY from_user_id, to_user_id) t)`)
 	_, _ = DB.Exec(`DELETE FROM food_ratings WHERE id NOT IN (
 		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM food_ratings GROUP BY place_id, user_id) t)`)
+	_, _ = DB.Exec(`DELETE FROM follows WHERE id NOT IN (
+		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM follows GROUP BY user_id, target_id) t)`)
+	_, _ = DB.Exec(`DELETE FROM favorites WHERE id NOT IN (
+		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM favorites GROUP BY user_id, post_id) t)`)
+	_, _ = DB.Exec(`DELETE FROM poll_votes WHERE id NOT IN (
+		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM poll_votes GROUP BY poll_id, user_id) t)`)
 
 	// 常用索引（忽略已存在错误）
 	indexes := []string{
@@ -282,6 +334,20 @@ func Migrate() error {
 		"CREATE INDEX idx_plugin_logs_slug ON plugin_logs (plugin_slug)",
 		"CREATE UNIQUE INDEX idx_bans_uniq ON bans (btype, bvalue)",
 		"CREATE UNIQUE INDEX idx_coin_tips_from_to ON coin_tips (from_user_id, to_user_id)",
+		"CREATE INDEX idx_comments_parent ON comments (post_id, parent_id)",
+		"CREATE UNIQUE INDEX idx_follows_uniq ON follows (user_id, target_id)",
+		"CREATE INDEX idx_follows_target ON follows (target_id)",
+		"CREATE UNIQUE INDEX idx_favorites_uniq ON favorites (user_id, post_id)",
+		"CREATE INDEX idx_favorites_user ON favorites (user_id)",
+		"CREATE INDEX idx_messages_from_to ON messages (from_user_id, to_user_id, id)",
+		"CREATE INDEX idx_messages_to_read ON messages (to_user_id, read_at)",
+		"CREATE INDEX idx_audit_created ON audit_logs (created_at)",
+		"CREATE INDEX idx_media_uploads_user ON media_uploads (user_id)",
+		"CREATE INDEX idx_media_uploads_post ON media_uploads (post_id)",
+		"CREATE INDEX idx_shop_items_enabled ON shop_items (enabled)",
+		"CREATE INDEX idx_shop_purchases_user ON shop_purchases (user_id)",
+		"CREATE UNIQUE INDEX idx_poll_votes_uniq ON poll_votes (poll_id, user_id)",
+		"CREATE INDEX idx_users_school ON users (school)",
 	}
 	for _, ix := range indexes {
 		_, _ = DB.Exec(ix)

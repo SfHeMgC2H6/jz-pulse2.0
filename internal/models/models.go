@@ -23,6 +23,9 @@ type User struct {
 	Exp            int   // 等级经验（累计）
 	CoinTenths     int   // 硬币余额，单位 0.1 枚
 	SessionVersion int64 // 修改密码后递增，使旧会话立即失效
+	BadgesRaw      string
+	School         string
+	SchoolVerified int
 	CreatedAt      string
 }
 
@@ -167,10 +170,17 @@ func IsAdminNickname(name string) bool {
 	return false
 }
 
+type settingCacheEntry struct {
+	value string
+	exp   time.Time
+}
+
 var (
-	setCache   sync.Map // 设置项内存缓存
+	setCache   sync.Map // 设置项内存缓存（带 TTL，兼容多实例部署）
 	setCacheMu sync.Mutex
 )
+
+const settingCacheTTL = 60 * time.Second
 
 // Now 返回统一格式的 UTC 时间字符串
 func Now() string { return time.Now().UTC().Format(time.RFC3339) }
@@ -188,8 +198,9 @@ func GetSettingOK(k string) (string, bool) {
 		return "", false
 	}
 	if v, ok := setCache.Load(k); ok {
-		s, _ := v.(string)
-		return s, true
+		if e, ok := v.(settingCacheEntry); ok && time.Now().Before(e.exp) {
+			return e.value, true
+		}
 	}
 	setCacheMu.Lock()
 	defer setCacheMu.Unlock()
@@ -197,7 +208,7 @@ func GetSettingOK(k string) (string, bool) {
 	if err := database.DB.QueryRow("SELECT v FROM settings WHERE k=?", k).Scan(&v); err != nil {
 		return "", false
 	}
-	setCache.Store(k, v)
+	setCache.Store(k, settingCacheEntry{value: v, exp: time.Now().Add(settingCacheTTL)})
 	return v, true
 }
 
@@ -215,7 +226,7 @@ func SetSetting(k, v string) error {
 	if _, err := database.DB.Exec(sql, k, v); err != nil {
 		return err
 	}
-	setCache.Store(k, v)
+	setCache.Store(k, settingCacheEntry{value: v, exp: time.Now().Add(settingCacheTTL)})
 	return nil
 }
 
@@ -246,8 +257,8 @@ func GetUserByID(id int64) *User {
 	}
 	u := &User{}
 	err := database.DB.QueryRow(
-		"SELECT id,username,email,password,IFNULL(avatar,''),status,IFNULL(exp,0),IFNULL(coin_tenths,0),IFNULL(session_version,0),IFNULL(created_at,'') FROM users WHERE id=?", id,
-	).Scan(&u.ID, &u.Username, &u.Email, &u.Password, &u.Avatar, &u.Status, &u.Exp, &u.CoinTenths, &u.SessionVersion, &u.CreatedAt)
+		"SELECT id,username,email,password,IFNULL(avatar,''),status,IFNULL(exp,0),IFNULL(coin_tenths,0),IFNULL(session_version,0),IFNULL(badges,''),IFNULL(school,''),IFNULL(school_verified,0),IFNULL(created_at,'') FROM users WHERE id=?", id,
+	).Scan(&u.ID, &u.Username, &u.Email, &u.Password, &u.Avatar, &u.Status, &u.Exp, &u.CoinTenths, &u.SessionVersion, &u.BadgesRaw, &u.School, &u.SchoolVerified, &u.CreatedAt)
 	if err != nil {
 		return nil
 	}
@@ -333,13 +344,18 @@ func NilStr(ns sql.NullString) string {
 
 // Prefs 用户个性化设置（服务端持久化）
 type Prefs struct {
-	Theme     string `json:"theme"`      // light | dark | auto
-	Columns   int    `json:"columns"`    // 1 | 2 | 3
-	FontScale int    `json:"font_scale"` // 90 | 100 | 115
+	Theme        string `json:"theme"`      // light | dark | auto
+	Columns      int    `json:"columns"`    // 1 | 2 | 3
+	FontScale    int    `json:"font_scale"` // 90 | 100 | 115
+	EmailNewPost int    `json:"email_new_post"`
+	EmailComment int    `json:"email_comment"`
+	Lang         string `json:"lang"` // zh | en
 }
 
 // DefaultPrefs 未登录/未设置时的默认值
-func DefaultPrefs() Prefs { return Prefs{Theme: "dark", Columns: 1, FontScale: 100} }
+func DefaultPrefs() Prefs {
+	return Prefs{Theme: "dark", Columns: 1, FontScale: 100, EmailNewPost: 1, EmailComment: 1, Lang: "zh"}
+}
 
 // Normalize 把非法值收敛到受支持范围
 func (p Prefs) Normalize() Prefs {
@@ -354,6 +370,15 @@ func (p Prefs) Normalize() Prefs {
 	if p.FontScale < 80 || p.FontScale > 140 {
 		p.FontScale = 100
 	}
+	if p.EmailNewPost != 0 && p.EmailNewPost != 1 {
+		p.EmailNewPost = 1
+	}
+	if p.EmailComment != 0 && p.EmailComment != 1 {
+		p.EmailComment = 1
+	}
+	if p.Lang != "en" && p.Lang != "zh" {
+		p.Lang = "zh"
+	}
 	return p
 }
 
@@ -364,8 +389,8 @@ func GetPrefs(uid int64) Prefs {
 		return p
 	}
 	err := database.DB.QueryRow(
-		"SELECT theme,cols,font_scale FROM user_prefs WHERE user_id=?", uid,
-	).Scan(&p.Theme, &p.Columns, &p.FontScale)
+		"SELECT theme,cols,font_scale,IFNULL(email_new_post,1),IFNULL(email_comment,1),IFNULL(lang,'zh') FROM user_prefs WHERE user_id=?", uid,
+	).Scan(&p.Theme, &p.Columns, &p.FontScale, &p.EmailNewPost, &p.EmailComment, &p.Lang)
 	if err != nil {
 		return DefaultPrefs()
 	}
@@ -378,14 +403,17 @@ func SavePrefs(uid int64, p Prefs) error {
 		return nil
 	}
 	p = p.Normalize()
-	q := `INSERT INTO user_prefs(user_id,theme,cols,font_scale,updated_at) VALUES(?,?,?,?,?)
+	q := `INSERT INTO user_prefs(user_id,theme,cols,font_scale,email_new_post,email_comment,lang,updated_at) VALUES(?,?,?,?,?,?,?,?)
 ON CONFLICT(user_id) DO UPDATE SET theme=excluded.theme, cols=excluded.cols,
-font_scale=excluded.font_scale, updated_at=excluded.updated_at`
+font_scale=excluded.font_scale, email_new_post=excluded.email_new_post,
+email_comment=excluded.email_comment, lang=excluded.lang, updated_at=excluded.updated_at`
 	if database.Driver == "mysql" {
-		q = `INSERT INTO user_prefs(user_id,theme,cols,font_scale,updated_at) VALUES(?,?,?,?,?)
-ON DUPLICATE KEY UPDATE theme=VALUES(theme), cols=VALUES(cols), font_scale=VALUES(font_scale), updated_at=VALUES(updated_at)`
+		q = `INSERT INTO user_prefs(user_id,theme,cols,font_scale,email_new_post,email_comment,lang,updated_at) VALUES(?,?,?,?,?,?,?,?)
+ON DUPLICATE KEY UPDATE theme=VALUES(theme), cols=VALUES(cols), font_scale=VALUES(font_scale),
+email_new_post=VALUES(email_new_post), email_comment=VALUES(email_comment), lang=VALUES(lang), updated_at=VALUES(updated_at)`
 	}
-	_, err := database.DB.Exec(q, uid, p.Theme, p.Columns, p.FontScale, Now())
+	_, err := database.DB.Exec(q, uid, p.Theme, p.Columns, p.FontScale,
+		p.EmailNewPost, p.EmailComment, p.Lang, Now())
 	return err
 }
 

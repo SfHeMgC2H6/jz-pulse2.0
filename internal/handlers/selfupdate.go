@@ -45,18 +45,20 @@ const maxSelfUpdateBytes = 256 << 20
 
 // updatePackage 单平台下载条目
 type updatePackage struct {
-	URL    string `json:"url"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
+	URL       string `json:"url"`
+	SHA256    string `json:"sha256"`
+	Signature string `json:"signature"`
+	Size      int64  `json:"size"`
 }
 
 // updateInfo 云端更新接口（update_url）返回的 JSON
 type updateInfo struct {
-	Version  string                   `json:"version"`
-	Notes    string                   `json:"notes"`
-	Download string                   `json:"download"`
-	SHA256   string                   `json:"sha256"`
-	Packages map[string]updatePackage `json:"packages"`
+	Version   string                   `json:"version"`
+	Notes     string                   `json:"notes"`
+	Download  string                   `json:"download"`
+	SHA256    string                   `json:"sha256"`
+	Signature string                   `json:"signature"` // 对 "sha256:<hex>" 的 Ed25519 签名（可选）
+	Packages  map[string]updatePackage `json:"packages"`
 }
 
 // AdminUpdateApply 执行一键更新（POST /admin/update/apply）
@@ -94,7 +96,7 @@ func applySelfUpdate(w http.ResponseWriter, r *http.Request, a *models.Admin) {
 		fail(w, http.StatusBadRequest, "当前已是最新版本（云端 "+info.Version+"）")
 		return
 	}
-	dlURL, wantSum := linuxAMD64Package(info)
+	dlURL, wantSum, wantSig := linuxAMD64Package(info)
 	if dlURL == "" {
 		fail(w, http.StatusBadGateway, "更新接口未提供 linux-amd64 下载地址")
 		return
@@ -107,6 +109,17 @@ func applySelfUpdate(w http.ResponseWriter, r *http.Request, a *models.Admin) {
 	if wantSum == "" {
 		fail(w, http.StatusBadGateway, "更新接口未提供 SHA256 校验值，为安全起见拒绝自动更新")
 		return
+	}
+	// 配置了更新公钥则强制验签，防止更新通道被劫持后下发恶意二进制。
+	if pub := strings.TrimSpace(models.GetSetting("update_pubkey")); pub != "" {
+		if strings.TrimSpace(wantSig) == "" {
+			fail(w, http.StatusBadGateway, "更新接口未提供签名，已阻止自动更新")
+			return
+		}
+		if err := util.VerifyEd25519SHA256(pub, wantSum, wantSig); err != nil {
+			fail(w, http.StatusBadGateway, "更新包签名校验失败："+err.Error())
+			return
+		}
 	}
 
 	// 3) 下载到可执行文件同目录的临时文件（保证同分区，rename 原子生效）
@@ -249,14 +262,14 @@ func fetchUpdateInfo() (*updateInfo, error) {
 	return &info, nil
 }
 
-// linuxAMD64Package 取 linux-amd64 的下载地址与校验值；无 packages 时回退顶层字段
-func linuxAMD64Package(info *updateInfo) (url, sha string) {
+// linuxAMD64Package 取 linux-amd64 的下载地址、校验值与签名；无 packages 时回退顶层字段
+func linuxAMD64Package(info *updateInfo) (url, sha, sig string) {
 	if info.Packages != nil {
 		if p, ok := info.Packages["linux-amd64"]; ok {
-			return p.URL, p.SHA256
+			return p.URL, p.SHA256, p.Signature
 		}
 	}
-	return info.Download, info.SHA256
+	return info.Download, info.SHA256, info.Signature
 }
 
 // fileSHA256 计算文件 SHA256（十六进制小写）

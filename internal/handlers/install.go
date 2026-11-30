@@ -3,6 +3,7 @@
 package handlers
 
 import (
+	"crypto/subtle"
 	"database/sql"
 	"fmt"
 	"net"
@@ -48,11 +49,22 @@ func buildMySQLDSN(host, port, dbname, user, pass, tlsMode string) (string, erro
 
 // InstallPage 渲染安装引导页
 func InstallPage(w http.ResponseWriter, r *http.Request) {
-	Render(w, r, "layout.html", "pg_install", map[string]any{"version": config.Version})
+	Render(w, r, "layout.html", "pg_install", map[string]any{
+		"version": config.Version, "tokenRequired": config.Cfg.InstallToken != "",
+	})
 }
 
 // InstallSubmit 处理安装表单：校验数据库连接、建表、写入管理员与默认设置
 func InstallSubmit(w http.ResponseWriter, r *http.Request) {
+	// 公网暴露的未安装实例可被他人抢先安装；配置环境变量
+	// CLEARLOVE_INSTALL_TOKEN 后必须携带匹配的安装令牌。
+	if expected := config.Cfg.InstallToken; expected != "" {
+		supplied := strings.TrimSpace(r.FormValue("install_token"))
+		if subtle.ConstantTimeCompare([]byte(supplied), []byte(expected)) != 1 {
+			fail(w, http.StatusForbidden, "安装令牌不正确")
+			return
+		}
+	}
 	dbType := r.FormValue("db_type")
 	siteName := strings.TrimSpace(r.FormValue("site_name"))
 	adminUser := strings.TrimSpace(r.FormValue("admin_user"))

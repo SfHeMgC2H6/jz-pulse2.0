@@ -4,7 +4,7 @@
   {{if .topics}}<div class="topic-bar">
     <div class="topic-chips" id="topic-chips">
       <a class="chip {{if not .topic}}active{{end}}" href="/">全部</a>
-      {{range .topics}}<a class="chip {{if eq $.topic .name}}active{{end}}" href="/?topic={{.name}}"># {{.name}}</a>{{end}}
+      {{range .topics}}<a class="chip {{if eq $.topic .name}}active{{end}}" href="/topic/{{.name}}"># {{.name}}</a>{{end}}
     </div>
     {{/* 话题较多时由脚本收起为单行，此处按钮用于展开全部 */}}
     <button type="button" class="chip-toggle" id="topic-toggle" hidden aria-expanded="false" aria-controls="topic-chips">
@@ -13,7 +13,7 @@
     </button>
   </div>{{end}}
 </div>
-<div class="masonry" id="masonry" data-topic="{{.topic}}" aria-live="polite"></div>
+<div class="masonry" id="masonry" data-topic="{{.topic}}" data-sort="{{.sort}}" aria-live="polite"></div>
 <div class="load-state" id="load-state">加载中...</div>
 <div id="sentinel" class="sentinel"></div>
 {{end}}
@@ -42,7 +42,7 @@
     </div>
     {{end}}
   </div>
-  {{if .Topic}}<a class="chip" href="/?topic={{.Topic}}"># {{.Topic}}</a>{{end}}
+  {{if .Topic}}<a class="chip" href="/topic/{{.Topic}}"># {{.Topic}}</a>{{end}}
   <div class="detail-content">{{nl2br .Content}}</div>
   <div class="media-grid media-{{len .Images}}">
     {{range .Images}}<img class="media" loading="lazy" src="{{.}}" alt="帖子图片">{{end}}
@@ -55,6 +55,8 @@
     </button>
     <span class="act"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a8 8 0 1 1-3.2-6.4L21 4l-1 4.4c.6 1.1 1 2.3 1 3.6z"/></svg>{{.CommentCount}}</span>
     {{if $.user}}{{if and .UserID (ne .UserID $.user.ID)}}<button class="act coin-btn" type="button" data-tip data-post="{{.ID}}" data-user="{{.UserID}}" title="投币支持" aria-label="投币支持"><img src="/static/coin.svg?v={{$.clvVersion}}" alt="" width="17" height="17"><span class="coin-count" data-post="{{.ID}}">{{.Coins}}</span></button>{{else}}<span class="act coin-stat" title="帖子投币数"><img src="/static/coin.svg?v={{$.clvVersion}}" alt="" width="17" height="17"><span class="coin-count" data-post="{{.ID}}">{{.Coins}}</span></span>{{end}}{{else}}<span class="act coin-stat" title="帖子投币数"><img src="/static/coin.svg?v={{$.clvVersion}}" alt="" width="17" height="17"><span class="coin-count" data-post="{{.ID}}">{{.Coins}}</span></span>{{end}}
+    {{if $.user}}<button class="act fav-btn {{if $.favorited}}is-fav{{end}}" data-id="{{.ID}}" type="button" aria-pressed="{{if $.favorited}}true{{else}}false{{end}}"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z"/></svg><span class="fav-count">{{$.favoriteCount}}</span></button>{{end}}
+    <a class="act" href="/post/{{.ID}}/poster.svg" target="_blank" rel="noopener" title="生成分享海报">海报</a>
     <button class="act report-btn" data-id="{{.ID}}" type="button">举报</button>
   </div>
   {{$.detail_actions_after}}
@@ -63,22 +65,40 @@
 {{end}}
 
 <section class="comments card">
-  <h3>全部评论（{{len .comments}}）</h3>
-  <div class="comment-list" id="comment-list">
+  <h3>评论（<span id="comment-total">{{.commentTotal}}</span>）<small class="muted">支持 @昵称 提醒对方</small></h3>
+  <div class="comment-list" id="comment-list" data-post="{{.post.ID}}" data-cursor="{{.commentCursor}}">
     {{range .comments}}
-    <div class="comment-item">
-      <span class="avatar small">{{substr0 .nickname}}</span>
+    <div class="comment-item" data-id="{{.ID}}">
+      {{if .Avatar}}<img class="avatar small" src="{{.Avatar}}" alt="{{.Nickname}}">{{else}}<span class="avatar small">{{substr0 .Nickname}}</span>{{end}}
       <div class="comment-body">
-        <span class="nickname">{{.nickname}}</span>
-        <p>{{nl2br .content}}</p>
-        <time>{{datefmt .created_at}}</time>
+        <span class="nickname">{{.Nickname}}</span>
+        {{if gt .Level 0}}<span class="level-badge lv{{.Level}}">Lv{{.Level}}</span>{{end}}
+        <p>{{nl2br .Content}}</p>
+        <time>{{datefmt .CreatedAt}}</time>
+        <button class="reply-btn" type="button" data-id="{{.ID}}" data-nick="{{.Nickname}}" aria-label="回复 {{.Nickname}}">回复</button>
+        {{if .Replies}}<div class="comment-replies">
+          {{range .Replies}}
+          <div class="comment-item reply-item" data-id="{{.ID}}">
+            <span class="avatar small">{{substr0 .Nickname}}</span>
+            <div class="comment-body">
+              <span class="nickname">{{.Nickname}}</span>
+              <p>{{nl2br .Content}}</p>
+              <time>{{datefmt .CreatedAt}}</time>
+              <button class="reply-btn" type="button" data-id="{{.ID}}" data-nick="{{.Nickname}}" aria-label="回复 {{.Nickname}}">回复</button>
+            </div>
+          </div>
+          {{end}}
+        </div>{{end}}
       </div>
     </div>
     {{else}}<p class="empty">还没有评论，来抢沙发</p>{{end}}
   </div>
+  {{if .commentMore}}<div class="btn-row"><button class="btn btn-ghost" type="button" id="comment-more" data-cursor="{{.commentCursor}}">加载更早的评论</button></div>{{end}}
   <form class="comment-form" id="comment-form" data-post="{{.post.ID}}">
+    <input type="hidden" name="parent_id" id="comment-parent" value="0">
+    <p class="muted" id="comment-reply-tip" hidden></p>
     <input type="text" name="nickname" maxlength="20" placeholder="昵称（可留空为匿名）">
-    <textarea name="content" maxlength="500" required placeholder="写下你的评论（500字以内）"></textarea>
+    <textarea name="content" maxlength="500" required placeholder="写下你的评论（500字以内，@昵称 可提醒对方）"></textarea>
     <button class="btn btn-primary" type="submit">发表评论</button>
   </form>
 </section>
@@ -221,14 +241,14 @@
 {{/* ============ 登录 ============ */}}
 {{define "pg_login"}}
 <form class="auth card" method="post" action="/login">
-  <h2>登录</h2>
+  <h2>{{.T.Do "登录" "Log in"}}</h2>
   <input type="hidden" name="_csrf" value="{{.csrf}}">
   {{with .err}}<p class="form-err">{{.}}</p>{{end}}
   <input type="hidden" name="next" value="{{.next}}">
   <label>用户名<input type="text" name="username" required maxlength="20"></label>
   <label>密码<input type="password" name="password" required minlength="6"></label>
-  <button class="btn btn-primary btn-block" type="submit">登录</button>
-  <p class="auth-alt"><a href="/forgot-password">忘记密码？</a> · 还没有账号？<a href="/register">立即注册</a></p>
+  <button class="btn btn-primary btn-block" type="submit">{{.T.Do "登录" "Log in"}}</button>
+  <p class="auth-alt"><a href="/forgot-password">{{.T.Do "忘记密码？" "Forgot password?"}}</a> · {{.T.Do "还没有账号？" "No account?"}} <a href="/register">{{.T.Do "立即注册" "Sign up"}}</a></p>
   <p class="auth-legal">登录或注册即默认同意 <a href="/terms" target="_blank" rel="noopener">《用户协议》</a> 和 <a href="/privacy" target="_blank" rel="noopener">《隐私政策》</a></p>
 </form>
 {{end}}
@@ -236,7 +256,7 @@
 {{/* ============ 注册 ============ */}}
 {{define "pg_register"}}
 <form class="auth card" method="post" action="/register">
-  <h2>注册</h2>
+  <h2>{{.T.Do "注册" "Sign up"}}</h2>
   <input type="hidden" name="_csrf" value="{{.csrf}}">
   {{with .err}}<p class="form-err">{{.}}</p>{{end}}
   {{if .allow}}
@@ -251,7 +271,7 @@
   </label>
   {{end}}
   <label>密码<input type="password" name="password" required minlength="6"></label>
-  <button class="btn btn-primary btn-block" type="submit">注册</button>
+  <button class="btn btn-primary btn-block" type="submit">{{.T.Do "注册" "Sign up"}}</button>
   {{else}}
   <p class="empty">本站已关闭注册</p>
   {{end}}
@@ -318,7 +338,9 @@
       </div>
       <p class="profile-title" id="profile-title"{{if not .card.Title}} hidden{{end}}>{{.card.Title}}</p>
       <p class="profile-bio" id="profile-bio"{{if not .card.Bio}} hidden{{end}}>{{.card.Bio}}</p>
-      <p class="muted">共 {{len .posts}} 条帖子{{if .self}} · 硬币 {{coins .owner.CoinTenths}} 枚{{end}}</p>
+      {{if .owner.School}}<p class="muted">🏫 {{.owner.School}}{{if eq .owner.SchoolVerified 1}} <span class="post-badge">校园认证</span>{{end}}</p>{{end}}
+      <p class="muted">共 {{len .posts}} 条帖子 · 关注 {{.followingCount}} · 粉丝 {{.followers}}{{if .self}} · 硬币 {{coins .owner.CoinTenths}} 枚{{end}}</p>
+      {{if .userBadges}}<div class="badge-wall profile-badges">{{range .userBadges}}<span class="post-badge">{{.}}</span>{{end}}</div>{{end}}
     </div>
     {{if .self}}
     <div class="profile-actions">
@@ -329,6 +351,13 @@
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/></svg>
       </a>
     </div>
+    {{else}}
+    {{if .user}}
+    <div class="profile-actions">
+      <button class="btn btn-primary follow-btn {{if .following}}is-following{{end}}" id="follow-btn" type="button" data-id="{{.owner.ID}}" aria-pressed="{{if .following}}true{{else}}false{{end}}">{{if .following}}已关注{{else}}+ 关注{{end}}</button>
+      {{if .canMessage}}<a class="btn btn-ghost" href="/messages/{{.owner.ID}}">私信</a>{{end}}
+    </div>
+    {{end}}
     {{end}}
   </div>
 </div>
@@ -386,6 +415,26 @@
       <button class="btn btn-ghost" type="submit">保存新密码</button>
       <p class="muted">修改后其它设备上的登录会立即失效。</p>
     </form>
+    <form class="prefs-group" method="post" action="/profile/school">
+      <input type="hidden" name="_csrf" value="{{.csrf}}">
+      <span class="prefs-label">学校 / 校园认证</span>
+      <input type="text" name="school" maxlength="40" value="{{.owner.School}}" placeholder="填写学校名称，认证由管理员审核">
+      <button class="btn btn-ghost" type="submit">保存学校</button>
+      <p class="muted">认证用户会出现在校际榜并显示校园认证徽章。</p>
+    </form>
+    <div class="prefs-group">
+      <span class="prefs-label">通知偏好</span>
+      <label class="check-row"><input type="checkbox" id="pref-email-post" {{if eq .prefs.EmailNewPost 1}}checked{{end}}> 新帖邮件提醒</label>
+      <label class="check-row"><input type="checkbox" id="pref-email-comment" {{if eq .prefs.EmailComment 1}}checked{{end}}> 评论 / @提醒邮件</label>
+      <label>界面语言
+        <select id="pref-lang">
+          <option value="zh" {{if ne .prefs.Lang "en"}}selected{{end}}>中文</option>
+          <option value="en" {{if eq .prefs.Lang "en"}}selected{{end}}>English (beta)</option>
+        </select>
+      </label>
+      <button class="btn btn-ghost" type="button" id="notify-enable">开启浏览器通知</button>
+      <p class="muted" id="notify-status"></p>
+    </div>
     <div class="prefs-group">
       <span class="prefs-label">主题</span>
       <div class="prefs-options" data-group="theme">
@@ -751,4 +800,156 @@
     </a>
   </div>
 </section>
+{{end}}
+
+{{/* ============ 搜索 ============ */}}
+{{define "pg_search"}}
+<div class="page-head"><h1 class="page-title">搜索</h1></div>
+<form class="card search-form" method="get" action="/search" role="search">
+  <input type="search" name="q" value="{{.q}}" placeholder="搜索帖子内容、昵称或话题" aria-label="搜索关键词" required>
+  <button class="btn btn-primary" type="submit">搜索</button>
+</form>
+{{if .q}}<p class="muted">找到 {{.total}} 条结果</p>{{end}}
+<div class="search-results">
+  {{range .results}}
+  <a class="card search-item" href="/post/{{.ID}}">
+    <div class="nick-row"><span class="nickname">{{.Nickname}}</span>{{if .Topic}}<span class="chip"># {{.Topic}}</span>{{end}}<time>{{datefmt .CreatedAt}}</time></div>
+    <p>{{.Content}}</p>
+  </a>
+  {{else}}{{if .q}}<p class="empty card">没有找到相关内容，换个关键词试试</p>{{end}}{{end}}
+</div>
+{{end}}
+
+{{/* ============ 我的收藏 ============ */}}
+{{define "pg_favorites"}}
+<h1 class="page-title">我的收藏</h1>
+<div class="search-results">
+  {{range .posts}}
+  <a class="card search-item" href="/post/{{.ID}}">
+    <div class="nick-row"><span class="nickname">{{.Nickname}}</span>{{if .Topic}}<span class="chip"># {{.Topic}}</span>{{end}}<time>{{datefmt .CreatedAt}}</time></div>
+    <p>{{snippet .Content 120}}</p>
+    <span class="muted">赞 {{.Likes}} · 评论 {{.CommentCount}}</span>
+  </a>
+  {{else}}<p class="empty card">还没有收藏，去 <a href="/hot">热榜</a> 逛逛吧</p>{{end}}
+</div>
+{{end}}
+
+{{/* ============ 私信列表 ============ */}}
+{{define "pg_messages"}}
+<div class="page-head"><h1 class="page-title">私信</h1><span class="muted">{{if .unread}}未读 {{.unread}} 条{{else}}暂无未读{{end}}</span></div>
+<div class="conv-list">
+  {{range .conversations}}
+  <a class="card conv-item" href="/messages/{{.PeerID}}">
+    {{if .Avatar}}<img class="avatar" src="{{.Avatar}}" alt="{{.PeerName}}">{{else}}<span class="avatar">{{substr0 .PeerName}}</span>{{end}}
+    <div class="conv-body">
+      <div class="nick-row"><span class="nickname">{{.PeerName}}</span>{{if .Unread}}<span class="nav-badge">{{.Unread}}</span>{{end}}<time>{{datefmt .UpdatedAt}}</time></div>
+      <p class="muted">{{.Excerpt}}</p>
+    </div>
+  </a>
+  {{else}}<p class="empty card">还没有私信。进入用户主页可以发起对话。</p>{{end}}
+</div>
+{{end}}
+
+{{/* ============ 私信会话 ============ */}}
+{{define "pg_message_thread"}}
+<div class="page-head">
+  <a class="mini-btn" href="/messages">返回</a>
+  <h1 class="page-title">{{.peer.Username}}</h1>
+</div>
+<div class="card msg-thread" id="msg-thread">
+  {{range .messages}}
+  <div class="msg-row {{if .Mine}}mine{{end}}">
+    <p>{{nl2br .Content}}</p>
+    <time>{{datefmt .At}}</time>
+  </div>
+  {{else}}<p class="empty">还没有消息，打个招呼吧</p>{{end}}
+</div>
+<form class="card msg-form" method="post" action="/messages/{{.peer.ID}}">
+  <input type="hidden" name="_csrf" value="{{.csrf}}">
+  <textarea name="content" maxlength="1000" required placeholder="输入私信内容（1000 字以内）"></textarea>
+  <button class="btn btn-primary" type="submit">发送</button>
+</form>
+{{end}}
+
+{{/* ============ 任务中心 ============ */}}
+{{define "pg_tasks"}}
+<h1 class="page-title">任务中心</h1>
+<p class="muted">每日任务与站点经验、硬币体系联动。今天发帖 {{.todayPosts}} 条、评论 {{.todayComments}} 条。</p>
+<div class="task-grid">
+  {{range .tasks}}
+  <div class="card task-item {{if .Done}}done{{end}}">
+    <div class="task-head"><strong>{{.Name}}</strong><span class="task-reward">{{.Reward}}</span></div>
+    <p class="muted">{{.Desc}}</p>
+    <div class="task-foot">
+      <span>{{if .Done}}已完成{{else}}待完成{{end}}</span>
+      {{if not .Done}}<a class="btn btn-ghost" href="{{.Link}}">去完成</a>{{end}}
+    </div>
+  </div>
+  {{end}}
+</div>
+{{end}}
+
+{{/* ============ 商城 ============ */}}
+{{define "pg_shop"}}
+<div class="page-head"><h1 class="page-title">硬币商城</h1><span class="muted">余额：{{.balance}} 枚</span></div>
+{{if .msg}}<p class="muted">{{.msg}}</p>{{end}}
+{{if .badges}}<div class="card badge-wall"><strong>我的徽章：</strong>{{range .badges}}<span class="post-badge">{{.}}</span>{{end}}</div>{{end}}
+<div class="shop-grid">
+  {{range .items}}
+  <div class="card shop-item">
+    <strong>{{.Name}}</strong>
+    <p class="muted">{{.Desc}}</p>
+    <div class="shop-foot">
+      <span class="shop-price">🪙 {{coins .Cost}}</span>
+      {{if .Owned}}<span class="muted">已拥有</span>{{else}}<form method="post" action="/shop/buy" class="inline-form" data-confirm="确定花费硬币购买吗？">
+        <input type="hidden" name="_csrf" value="{{$.csrf}}"><input type="hidden" name="id" value="{{.ID}}">
+        <button class="btn btn-primary" type="submit">购买</button></form>{{end}}
+    </div>
+    {{if .Badge}}<p class="muted">购买后获得徽章「{{.Badge}}」</p>{{end}}
+  </div>
+  {{else}}<p class="empty card">商城暂未上架物品</p>{{end}}
+</div>
+{{end}}
+
+{{/* ============ 校际榜 ============ */}}
+{{define "pg_schools"}}
+<h1 class="page-title">校际榜</h1>
+<p class="muted">按学校统计注册用户与帖子数量。填写学校后可在个人主页展示认证标识。</p>
+<div class="card table-card"><div class="table-scroll"><table class="table">
+  <thead><tr><th>排名</th><th>学校</th><th>用户数</th><th>认证用户</th><th>帖子数</th></tr></thead>
+  <tbody>{{range $i, $s := .schools}}<tr><td>{{plus1 $i}}</td><td>{{$s.Name}}</td><td>{{$s.Users}}</td><td>{{$s.Verified}}</td><td>{{$s.Posts}}</td></tr>{{else}}<tr><td colspan="5" class="empty">暂无学校数据</td></tr>{{end}}</tbody>
+</table></div></div>
+{{end}}
+
+{{/* ============ 投票 ============ */}}
+{{define "pg_poll"}}
+<h1 class="page-title">站内投票</h1>
+{{if .msg}}<p class="muted">{{.msg}}</p>{{end}}
+{{with .poll}}
+<div class="card poll-card">
+  <h2>{{.Question}}</h2>
+  <p class="muted">共 {{.Total}} 票</p>
+  <form method="post" action="/poll/vote">
+    <input type="hidden" name="_csrf" value="{{$.csrf}}">
+    <input type="hidden" name="id" value="{{.ID}}">
+    {{if eq .Voted -1}}
+      {{range $i, $opt := .Options}}<label class="check-row"><input type="radio" name="option" value="{{$i}}" required> {{$opt}}</label>{{end}}
+      <button class="btn btn-primary" type="submit">投票</button>
+    {{else}}
+      {{$poll := .}}
+      {{range $i, $opt := $poll.Options}}<div class="poll-result"><span>{{$opt}}{{if eq $i $poll.Voted}}（我的选择）{{end}}</span><span>{{index $poll.Counts $i}} 票</span></div>{{end}}
+      <p class="muted">你已投票，感谢参与。</p>
+    {{end}}
+  </form>
+</div>
+{{else}}<p class="empty card">当前没有进行中的投票</p>{{end}}
+{{end}}
+
+{{/* ============ 退订 ============ */}}
+{{define "pg_unsubscribe"}}
+<div class="auth card">
+  <h2>邮件提醒设置</h2>
+  {{if .ok}}<p>已关闭新帖邮件与评论邮件提醒。你仍可登录后在个人设置中重新开启。</p>{{else}}<p>退订链接无效或已过期。请登录后到个人设置 → 通知偏好中关闭邮件提醒。</p>{{end}}
+  <p class="auth-alt"><a href="/">返回首页</a></p>
+</div>
 {{end}}

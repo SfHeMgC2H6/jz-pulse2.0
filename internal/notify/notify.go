@@ -74,9 +74,10 @@ func sendNewPost(n postNotice) {
 
 	// 收件人：所有启用账号且填写了邮箱的用户（包含作者本人）。
 	rows, err := database.DB.Query(
-		`SELECT email FROM users
-		 WHERE status=1 AND email<>''
-		 ORDER BY id LIMIT ?`, mailMaxRecipients)
+		`SELECT u.email FROM users u
+		 LEFT JOIN user_prefs p ON p.user_id=u.id
+		 WHERE u.status=1 AND u.email<>'' AND IFNULL(p.email_new_post,1)=1
+		 ORDER BY u.id LIMIT ?`, mailMaxRecipients)
 	if err != nil {
 		util.Log("warn", "读取新帖邮件收件人失败: %v", err)
 		return
@@ -165,6 +166,9 @@ func buildBody(siteName, siteURL, nickname, content string, postID int64) string
 		fmt.Fprintf(&b, "查看帖子：%s/post/%d\n\n", siteURL, postID)
 	} else {
 		b.WriteString("请登录站点查看最新帖子。\n\n")
+	}
+	if siteURL != "" {
+		fmt.Fprintf(&b, "关闭邮件提醒：%s/unsubscribe（登录后一键关闭）\n\n", siteURL)
 	}
 	b.WriteString("—— 此邮件由系统自动发送，请勿直接回复。")
 	return b.String()

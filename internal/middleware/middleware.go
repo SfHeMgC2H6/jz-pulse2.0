@@ -244,6 +244,8 @@ func multipartCSRFLimit(path string) int64 {
 		return 55 << 20
 	case path == "/admin/migrate/start":
 		return 210 << 20
+	case path == "/admin/backup/restore":
+		return 1 << 30
 	case path == "/admin/plugins/config", path == "/admin/background/upload":
 		return 32 << 20
 	case path == "/food/new", path == "/chat/send":
@@ -278,17 +280,21 @@ func firstValues(v url.Values) map[string]string {
 // isBanned 检查 IP 是否在封禁名单
 func isBanned(ip string) bool {
 	var n int64
-	err := database.DB.QueryRow("SELECT COUNT(1) FROM bans WHERE btype='ip' AND bvalue=?", ip).Scan(&n)
+	err := database.DB.QueryRow(
+		"SELECT COUNT(1) FROM bans WHERE btype='ip' AND bvalue=? AND (IFNULL(expires_at,'')='' OR expires_at>?)",
+		ip, models.Now()).Scan(&n)
 	return err == nil && n > 0
 }
 
-// IsFingerprintBanned 供 handlers 检查浏览器指纹封禁
+// IsFingerprintBanned 供 handlers 检查浏览器指纹封禁（忽略已过期记录）
 func IsFingerprintBanned(fp string) bool {
 	if fp == "" {
 		return false
 	}
 	var n int64
-	err := database.DB.QueryRow("SELECT COUNT(1) FROM bans WHERE btype='fingerprint' AND bvalue=?", fp).Scan(&n)
+	err := database.DB.QueryRow(
+		"SELECT COUNT(1) FROM bans WHERE btype='fingerprint' AND bvalue=? AND (IFNULL(expires_at,'')='' OR expires_at>?)",
+		fp, models.Now()).Scan(&n)
 	return err == nil && n > 0
 }
 
