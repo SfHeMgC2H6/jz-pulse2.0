@@ -10,12 +10,35 @@ import (
 	"clearlove/internal/models"
 )
 
-const (
-	commentPageSize = 20
-	commentMaxDepth = 1 // 只允许一级回复，回复的回复自动挂到顶层
-)
+const commentPageSize = 20
 
 var mentionRe = regexp.MustCompile(`@([A-Za-z0-9_\x{4e00}-\x{9fa5}\-]{1,32})`)
+
+// commentSelectCols 评论行查询列（顶层与回复共用，避免两处漂移）。
+const commentSelectCols = `c.id,IFNULL(c.parent_id,0),IFNULL(c.user_id,0),IFNULL(c.nickname,'匿名'),
+	IFNULL(c.content,''),IFNULL(c.created_at,''),IFNULL(u.avatar,''),IFNULL(u.exp,0)`
+
+// rowScanner 抽象 *sql.Rows，便于共用扫描逻辑。
+type rowScanner interface{ Scan(dest ...any) error }
+
+// scanCommentRow 扫描一行评论并计算等级；扫描失败返回 nil。
+func scanCommentRow(sc rowScanner) *commentRow {
+	c := &commentRow{Replies: []*commentRow{}}
+	var exp int
+	if sc.Scan(&c.ID, &c.ParentID, &c.UserID, &c.Nickname, &c.Content,
+		&c.CreatedAt, &c.Avatar, &exp) != nil {
+		return nil
+	}
+	c.Level = models.LevelForExp(exp).Num
+	// 匿名评论不公开真实账号、头像与等级，避免通过 user_id/主页链接去匿名化。
+	// 真实 user_id 仍保存在库中，仅供删除与安全管理使用。
+	if strings.TrimSpace(c.Nickname) == "匿名" {
+		c.UserID = 0
+		c.Avatar = ""
+		c.Level = 0
+	}
+	return c
+}
 
 // commentRow 评论区展示结构（模板与 API 共用）
 type commentRow struct {
@@ -40,8 +63,7 @@ func commentPage(postID, before int64, limit int) (rows []*commentRow, cursor in
 		limit = commentPageSize
 	}
 	total = models.QueryInt("SELECT COUNT(1) FROM comments WHERE post_id=? AND status=1", postID)
-	q := `SELECT c.id,IFNULL(c.parent_id,0),IFNULL(c.user_id,0),IFNULL(c.nickname,'匿名'),
-	             IFNULL(c.content,''),IFNULL(c.created_at,''),IFNULL(u.avatar,''),IFNULL(u.exp,0)
+	q := `SELECT ` + commentSelectCols + `
 	      FROM comments c LEFT JOIN users u ON u.id=c.user_id
 	      WHERE c.post_id=? AND c.status=1 AND IFNULL(c.parent_id,0)=0`
 	args := []any{postID}
@@ -58,11 +80,7 @@ func commentPage(postID, before int64, limit int) (rows []*commentRow, cursor in
 	var order []int64
 	byID := map[int64]*commentRow{}
 	for dbRows.Next() {
-		c := &commentRow{Replies: []*commentRow{}}
-		var exp int
-		if dbRows.Scan(&c.ID, &c.ParentID, &c.UserID, &c.Nickname, &c.Content,
-			&c.CreatedAt, &c.Avatar, &exp) == nil {
-			c.Level = models.LevelForExp(exp).Num
+		if c := scanCommentRow(dbRows); c != nil {
 			order = append(order, c.ID)
 			byID[c.ID] = c
 		}
@@ -80,20 +98,16 @@ func commentPage(postID, before int64, limit int) (rows []*commentRow, cursor in
 	cursor = order[len(order)-1] // 本页最旧的顶层评论 ID
 	ph, phArgs := buildIN(order)
 	replyRows, err := database.DB.Query(
-		`SELECT c.id,IFNULL(c.parent_id,0),IFNULL(c.user_id,0),IFNULL(c.nickname,'匿名'),
-		        IFNULL(c.content,''),IFNULL(c.created_at,''),IFNULL(u.avatar,''),IFNULL(u.exp,0)
+		`SELECT `+commentSelectCols+`
 		 FROM comments c LEFT JOIN users u ON u.id=c.user_id
-		 WHERE c.status=1 AND c.parent_id IN (`+ph+`) ORDER BY c.id`, phArgs...)
+		 WHERE c.post_id=? AND c.status=1 AND c.parent_id IN (`+ph+`) ORDER BY c.id`,
+		append([]any{postID}, phArgs...)...)
 	if err != nil {
 		return rows, cursor, total, hasMore
 	}
 	defer replyRows.Close()
 	for replyRows.Next() {
-		c := &commentRow{Replies: []*commentRow{}}
-		var exp int
-		if replyRows.Scan(&c.ID, &c.ParentID, &c.UserID, &c.Nickname, &c.Content,
-			&c.CreatedAt, &c.Avatar, &exp) == nil {
-			c.Level = models.LevelForExp(exp).Num
+		if c := scanCommentRow(replyRows); c != nil {
 			if parent := byID[c.ParentID]; parent != nil {
 				parent.Replies = append(parent.Replies, c)
 			}
@@ -115,7 +129,7 @@ func latestComments(postID int64, n int) []CommentItem {
 		return []CommentItem{}
 	}
 	defer rows.Close()
-	var out []CommentItem
+	out := []CommentItem{}
 	for rows.Next() {
 		var it CommentItem
 		if rows.Scan(&it.Nickname, &it.Content, &it.CreatedAt) == nil {

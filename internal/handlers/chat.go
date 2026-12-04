@@ -222,6 +222,12 @@ func ChatSend(w http.ResponseWriter, r *http.Request) {
 				_ = f.Close()
 				break
 			}
+			if !util.AllowUploadBytes("up-user:"+int64ToStr(u.ID), fh.Size, util.MaxDailyUserUpload) {
+				_ = f.Close()
+				releaseChatSend(u.ID, reservedAt)
+				chatFail(w, r, http.StatusTooManyRequests, "今日上传额度已用完，请明天再试")
+				return
+			}
 			p, saveErr := util.SaveImage(fh)
 			_ = f.Close()
 			if saveErr != nil {

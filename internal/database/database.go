@@ -24,6 +24,16 @@ var DB *sql.DB
 // Driver 当前驱动名（sqlite / mysql）
 var Driver string
 
+// SQLitePath 返回实际使用的 SQLite 数据库文件路径。
+// 默认/历史默认路径跟随数据目录（支持 CLEARLOVE_DATA_DIR 自定义）。
+func SQLitePath() string {
+	p := config.Cfg.SQLitePath
+	if p == "" || p == "data/clearlove.db" {
+		p = filepath.Join(config.Cfg.DataDir, "clearlove.db")
+	}
+	return p
+}
+
 // Connect 依据配置打开数据库连接
 func Connect() error {
 	var dsn string
@@ -33,11 +43,7 @@ func Connect() error {
 		dsn = config.Cfg.MySQLDsn
 	case "sqlite", "":
 		Driver = "sqlite"
-		dsn = config.Cfg.SQLitePath
-		// 默认/历史默认路径跟随数据目录（支持 CLEARLOVE_DATA_DIR 自定义）
-		if dsn == "" || dsn == "data/clearlove.db" {
-			dsn = filepath.Join(config.Cfg.DataDir, "clearlove.db")
-		}
+		dsn = SQLitePath()
 		if dir := filepath.Dir(dsn); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return fmt.Errorf("创建数据库目录失败: %w", err)
@@ -307,25 +313,33 @@ func Migrate() error {
 		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM favorites GROUP BY user_id, post_id) t)`)
 	_, _ = DB.Exec(`DELETE FROM poll_votes WHERE id NOT IN (
 		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM poll_votes GROUP BY poll_id, user_id) t)`)
+	_, _ = DB.Exec(`DELETE FROM shop_purchases WHERE id NOT IN (
+		SELECT min_id FROM (SELECT MIN(id) AS min_id FROM shop_purchases GROUP BY user_id, item_id) t)`)
 
 	// 常用索引（忽略已存在错误）
 	indexes := []string{
 		"CREATE INDEX idx_posts_created ON posts (created_at)",
 		"CREATE INDEX idx_posts_topic ON posts (topic_id)",
 		"CREATE INDEX idx_posts_user ON posts (user_id)",
+		"CREATE INDEX idx_posts_status_id ON posts (status, id)",
+		"CREATE INDEX idx_posts_user_status ON posts (user_id, status)",
+		"CREATE INDEX idx_posts_topic_status ON posts (topic_id, status, id)",
 		"CREATE INDEX idx_comments_status ON comments (status)",
 		"CREATE INDEX idx_media_post ON medias (post_id)",
 		"CREATE INDEX idx_comments_post ON comments (post_id)",
+		"CREATE INDEX idx_comments_post_status_parent ON comments (post_id, status, parent_id, id)",
 		"CREATE INDEX idx_likes_post ON likes (post_id)",
 		"CREATE UNIQUE INDEX idx_likes_uniq ON likes (post_id, fingerprint)",
 		"CREATE INDEX idx_food_places_created ON food_places (created_at)",
 		"CREATE UNIQUE INDEX idx_food_ratings_uniq ON food_ratings (place_id, user_id)",
+		"CREATE INDEX idx_food_ratings_place ON food_ratings (place_id, score)",
 		"CREATE INDEX idx_food_reviews_place ON food_reviews (place_id)",
+		"CREATE INDEX idx_food_reviews_place_status ON food_reviews (place_id, status, id)",
 		"CREATE INDEX idx_chat_messages_user ON chat_messages (user_id)",
 		"CREATE INDEX idx_coin_tips_post ON coin_tips (post_id)",
 		"CREATE INDEX idx_coin_tips_to ON coin_tips (to_user_id)",
 		"CREATE INDEX idx_coin_tips_from_to ON coin_tips (from_user_id, to_user_id, created_at)",
-		"CREATE INDEX idx_events_target ON events (target_id, id)",
+		"CREATE INDEX idx_events_post ON events (post_id, id)",
 		"CREATE INDEX idx_events_actor ON events (actor_id, id)",
 		"CREATE INDEX idx_events_to ON events (to_user_id, id)",
 		"CREATE INDEX idx_events_type ON events (type, id)",
@@ -333,7 +347,9 @@ func Migrate() error {
 		"CREATE INDEX idx_pwreset_user ON password_resets (user_id)",
 		"CREATE INDEX idx_plugin_logs_slug ON plugin_logs (plugin_slug)",
 		"CREATE UNIQUE INDEX idx_bans_uniq ON bans (btype, bvalue)",
-		"CREATE UNIQUE INDEX idx_coin_tips_from_to ON coin_tips (from_user_id, to_user_id)",
+		// 唯一索引必须使用与上面普通索引不同的名字，否则 CREATE 会因重名失败，
+		// 「同一用户对同一作者只能投币一次」的并发约束实际不会生效。
+		"CREATE UNIQUE INDEX idx_coin_tips_uniq ON coin_tips (from_user_id, to_user_id)",
 		"CREATE INDEX idx_comments_parent ON comments (post_id, parent_id)",
 		"CREATE UNIQUE INDEX idx_follows_uniq ON follows (user_id, target_id)",
 		"CREATE INDEX idx_follows_target ON follows (target_id)",
@@ -346,6 +362,7 @@ func Migrate() error {
 		"CREATE INDEX idx_media_uploads_post ON media_uploads (post_id)",
 		"CREATE INDEX idx_shop_items_enabled ON shop_items (enabled)",
 		"CREATE INDEX idx_shop_purchases_user ON shop_purchases (user_id)",
+		"CREATE UNIQUE INDEX idx_shop_purchases_uniq ON shop_purchases (user_id, item_id)",
 		"CREATE UNIQUE INDEX idx_poll_votes_uniq ON poll_votes (poll_id, user_id)",
 		"CREATE INDEX idx_users_school ON users (school)",
 	}

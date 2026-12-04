@@ -166,7 +166,7 @@
     </div>
     <div class="grid2">
       <label>账号<input type="text" name="smtp_user" value="{{.s.smtp_user}}"></label>
-      <label>密码/授权码<input type="password" name="smtp_pass" value="" placeholder="{{if .s.smtp_pass}}已设置，留空保持不变{{else}}未设置{{end}}" autocomplete="new-password"></label>
+      <label>密码/授权码<input type="password" name="smtp_pass" value="" placeholder="{{if .smtpPassSet}}已设置，留空保持不变{{else}}未设置{{end}}" autocomplete="new-password"></label>
     </div>
     <label class="check-row"><input type="checkbox" name="smtp_pass_clear" value="1"> 清除已保存的 SMTP 密码（关闭邮件功能时勾选）</label>
     <label>发件人地址<input type="text" name="smtp_from" value="{{.s.smtp_from}}" placeholder="与你邮箱一致"></label>
@@ -183,7 +183,7 @@
       <label>模型名<input type="text" name="ai_model" value="{{.s.ai_model}}" placeholder="deepseek-flash"></label>
     </div>
     <p class="muted">只填 Base URL（例如 https://api.deepseek.com），不要带 /v4 或 /chat/completions。保存启用中的 AI 配置时，系统会先做一次最小请求校验地址、Key 和模型。</p>
-    <label>API Key<input type="password" name="ai_key" value="" placeholder="{{if .s.ai_key}}已设置，留空保持不变{{else}}未设置{{end}}" autocomplete="new-password"></label>
+    <label>API Key<input type="password" name="ai_key" value="" placeholder="{{if .aiKeySet}}已设置，留空保持不变{{else}}未设置{{end}}" autocomplete="new-password"></label>
     <label class="check-row"><input type="checkbox" name="ai_key_clear" value="1"> 清除已保存的 AI API Key（停用 AI 时勾选）</label>
     <label class="check-row"><input type="checkbox" name="ai_autopatrol" value="1" {{if eq .s.ai_autopatrol "1"}}checked{{end}}> 开启 AI 智能体自动巡查（每10分钟一次，对未审过的帖子和评论执行保留/隐藏/删除并留痕）</label>
     <label class="check-row"><input type="checkbox" name="ai_precheck" value="1" {{if eq .s.ai_precheck "1"}}checked{{end}}> 发帖与评论自动审核（违规阻止发布并提示用户修改）</label>
@@ -458,7 +458,7 @@
     <label>角色
       <select name="role">
         <option value="custom">自定义权限</option>
-        <option value="super">超级管理员（全部权限）</option>
+        {{if eq .admin.Role "super"}}<option value="super">超级管理员（全部权限）</option>{{end}}
       </select>
     </label>
     <fieldset class="perm-fieldset">

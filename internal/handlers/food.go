@@ -74,7 +74,8 @@ IFNULL((SELECT AVG(score) FROM food_ratings r WHERE r.place_id=p.id),0),
 (SELECT COUNT(1) FROM food_ratings r WHERE r.place_id=p.id)
 FROM food_places p WHERE p.status=1
 ORDER BY (SELECT IFNULL(AVG(r.score),0) FROM food_ratings r WHERE r.place_id=p.id) DESC,
-         (SELECT COUNT(1) FROM food_ratings r WHERE r.place_id=p.id) DESC, p.id DESC`)
+         (SELECT COUNT(1) FROM food_ratings r WHERE r.place_id=p.id) DESC, p.id DESC
+LIMIT 200`)
 	if err != nil {
 		return out
 	}
@@ -112,7 +113,7 @@ SELECT r.id,r.user_id,
 IFNULL(NULLIF(u.username,''), IFNULL(NULLIF(r.nickname,''),'匿名')),
 IFNULL(u.avatar,''),r.content,IFNULL(u.exp,0),r.created_at
 FROM food_reviews r LEFT JOIN users u ON u.id=r.user_id
-WHERE r.place_id=? AND r.status=1 ORDER BY r.id DESC`, placeID)
+WHERE r.place_id=? AND r.status=1 ORDER BY r.id DESC LIMIT 200`, placeID)
 	if err != nil {
 		return out
 	}
@@ -220,6 +221,10 @@ func FoodCreate(w http.ResponseWriter, r *http.Request) {
 	if multipart {
 		if f, fh, err := r.FormFile("image"); err == nil {
 			defer f.Close()
+			if !util.AllowUploadBytes("up-user:"+int64ToStr(u.ID), fh.Size, util.MaxDailyUserUpload) {
+				failForm("今日上传额度已用完，请明天再试")
+				return
+			}
 			imagePath, err = util.SaveImage(fh)
 			if err != nil {
 				failForm("店铺图片：" + err.Error())

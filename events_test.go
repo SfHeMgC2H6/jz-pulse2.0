@@ -264,7 +264,8 @@ func TestEventHooksCreateLikeCommentTip(t *testing.T) {
 	}
 
 	// 5) 发帖
-	w := do(http.MethodPost, "/api/v1/posts", "application/json", `{"content":"bob new post"}`, bob)
+	// 显式昵称（非“匿名”）才会在广播事件中携带作者 ID
+	w := do(http.MethodPost, "/api/v1/posts", "application/json", `{"content":"bob new post","nickname":"bob"}`, bob)
 	if w.Code != http.StatusOK {
 		t.Fatalf("发帖失败: %d %s", w.Code, w.Body.String())
 	}

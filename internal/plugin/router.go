@@ -44,7 +44,7 @@ func AppHandler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		if !checkAuth(w, r, route.Auth) {
+		if !checkAuth(w, r, route) {
 			return
 		}
 		serveHandler(w, r, app, route.Fn, route.JSON, nil)
@@ -130,11 +130,11 @@ func matchRoute(a *App, method, sub string) (*RouteReg, bool) {
 	return nil, false
 }
 
-func checkAuth(w http.ResponseWriter, r *http.Request, auth string) bool {
+func checkAuth(w http.ResponseWriter, r *http.Request, route *RouteReg) bool {
 	if viewProvider == nil {
 		return true
 	}
-	switch strings.ToLower(strings.TrimSpace(auth)) {
+	switch strings.ToLower(strings.TrimSpace(route.Auth)) {
 	case "user":
 		if viewProvider.UserID(r) == 0 {
 			next := r.URL.Path
@@ -147,6 +147,16 @@ func checkAuth(w http.ResponseWriter, r *http.Request, auth string) bool {
 	case "admin":
 		if viewProvider.AdminID(r) == 0 {
 			http.Error(w, "需要管理员身份", http.StatusForbidden)
+			return false
+		}
+		// auth:"admin" 不能只代表“任意管理员”：低权限管理员（如仅公告）
+		// 不应能调用插件提供的后台接口。未声明 perm 时按 plugins 权限组处理。
+		perm := strings.TrimSpace(route.Perm)
+		if perm == "" {
+			perm = "plugins"
+		}
+		if !viewProvider.AdminPerm(r, perm) {
+			http.Error(w, "没有操作权限", http.StatusForbidden)
 			return false
 		}
 	}

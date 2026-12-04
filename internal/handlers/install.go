@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	mysql "github.com/go-sql-driver/mysql"
@@ -55,15 +56,27 @@ func InstallPage(w http.ResponseWriter, r *http.Request) {
 }
 
 // InstallSubmit 处理安装表单：校验数据库连接、建表、写入管理员与默认设置
+var installMu sync.Mutex
+
 func InstallSubmit(w http.ResponseWriter, r *http.Request) {
-	// 公网暴露的未安装实例可被他人抢先安装；配置环境变量
-	// CLEARLOVE_INSTALL_TOKEN 后必须携带匹配的安装令牌。
-	if expected := config.Cfg.InstallToken; expected != "" {
-		supplied := strings.TrimSpace(r.FormValue("install_token"))
-		if subtle.ConstantTimeCompare([]byte(supplied), []byte(expected)) != 1 {
-			fail(w, http.StatusForbidden, "安装令牌不正确")
-			return
-		}
+	// 串行化安装：并发请求可能同时通过“尚无管理员”检查并重复写配置。
+	installMu.Lock()
+	defer installMu.Unlock()
+	if config.Cfg.Installed {
+		fail(w, http.StatusForbidden, "站点已完成安装")
+		return
+	}
+	// 公网暴露的未安装实例可被他人抢先安装。未设置环境变量时，
+	// main 会生成一次性令牌并打印到服务日志；这里始终强制校验。
+	if !util.RateAllow("install:"+util.ClientIP(r), 5, 10*time.Minute) {
+		fail(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+		return
+	}
+	expected := config.Cfg.InstallToken
+	supplied := strings.TrimSpace(r.FormValue("install_token"))
+	if expected == "" || subtle.ConstantTimeCompare([]byte(supplied), []byte(expected)) != 1 {
+		fail(w, http.StatusForbidden, "安装令牌不正确（请查看服务启动日志中的一次性令牌）")
+		return
 	}
 	dbType := r.FormValue("db_type")
 	siteName := strings.TrimSpace(r.FormValue("site_name"))
@@ -134,6 +147,12 @@ func InstallSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 数据库已有管理员时拒绝重新安装，避免配置丢失后覆盖已有站点。
+	if models.QueryInt("SELECT COUNT(1) FROM admins") > 0 {
+		fail(w, http.StatusConflict, "数据库中已存在管理员账号，已拒绝重新安装")
+		return
+	}
+
 	// 默认设置
 	defaults := map[string]string{
 		"site_name": siteName, "theme": "default", "allow_register": "1",
@@ -164,6 +183,7 @@ func InstallSubmit(w http.ResponseWriter, r *http.Request) {
 
 	// 标记安装完成并重启协程不需要：配置已生效
 	config.Cfg.Installed = true
+	config.Cfg.InstallToken = ""
 	if err := config.Save(); err != nil {
 		fail(w, 500, "配置写入失败: "+err.Error())
 		return

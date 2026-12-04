@@ -48,7 +48,7 @@ func AdminLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(r.FormValue("username"))
 	// 与发帖守卫共用失败锁定：同一 IP 连续失败 5 次锁 10 分钟，防止后台账号被在线爆破
 	if adminTryBlocked("login:"+ip) || !util.RateAllow("adminlogin:"+ip, 20, 10*time.Minute) ||
-		!util.RateAllow("adminlogin-user:"+strings.ToLower(username), 10, 10*time.Minute) {
+		!util.RateAllow("adminlogin-user:"+strings.ToLower(username)+"|"+ip, 10, 10*time.Minute) {
 		Render(w, r, "admin_layout.html", "pg_admin_login", map[string]any{"err": "失败次数过多，请 10 分钟后再试"})
 		return
 	}
@@ -58,7 +58,14 @@ func AdminLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	var ver int64
 	err := database.DB.QueryRow("SELECT id,password,IFNULL(session_version,0) FROM admins WHERE username=?", username).
 		Scan(&id, &hash, &ver)
-	if err != nil || !util.CheckPassword(hash, password) {
+	if err != nil {
+		// 账号不存在也执行一次 bcrypt，避免用响应时间枚举管理员用户名。
+		_ = util.CheckPassword(loginDummyHash, password)
+		adminTryFail("login:" + ip)
+		Render(w, r, "admin_layout.html", "pg_admin_login", map[string]any{"err": "用户名或密码错误"})
+		return
+	}
+	if !util.CheckPassword(hash, password) {
 		adminTryFail("login:" + ip)
 		Render(w, r, "admin_layout.html", "pg_admin_login", map[string]any{"err": "用户名或密码错误"})
 		return
@@ -76,6 +83,33 @@ func AdminLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------- 仪表盘 ----------
+
+// dayRange 仪表盘趋势的自然日区间（Start/End 为库内 UTC RFC3339）。
+type dayRange struct{ Label, Start, End string }
+
+// dailyCounts 用一条查询统计各自然日区间的行数；table 仅取内部常量。
+func dailyCounts(table string, days []dayRange) []int64 {
+	var b strings.Builder
+	b.WriteString("SELECT ")
+	args := make([]any, 0, len(days)*2)
+	for i, d := range days {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString("IFNULL(SUM(CASE WHEN created_at>=? AND created_at<? THEN 1 ELSE 0 END),0)")
+		args = append(args, d.Start, d.End)
+	}
+	b.WriteString(" FROM " + table)
+	out := make([]int64, len(days))
+	dest := make([]any, len(days))
+	for i := range out {
+		dest[i] = &out[i]
+	}
+	if err := database.DB.QueryRow(b.String(), args...).Scan(dest...); err != nil {
+		return make([]int64, len(days))
+	}
+	return out
+}
 
 // AdminDashboard 统计：用户数、帖子数、今日新增、近7天活跃（发帖/评论去重身份）
 func AdminDashboard(w http.ResponseWriter, r *http.Request) {
@@ -95,24 +129,28 @@ func AdminDashboard(w http.ResponseWriter, r *http.Request) {
 			UNION
 			SELECT user_id, ip FROM comments WHERE created_at >= ?
 		) t`, week, week)
-	// 近 7 天趋势（按本地自然日）
+	// 近 7 天趋势（按本地自然日；每张表一次查询取回 7 天区间）
 	type dayStat struct {
 		Day      string
 		Posts    int64
 		Comments int64
 		Users    int64
 	}
-	var daily []dayStat
+	days := make([]dayRange, 0, 7)
 	for i := 6; i >= 0; i-- {
-		dayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, nowLocal.Location()).AddDate(0, 0, -i)
-		dayEnd := dayStart.AddDate(0, 0, 1)
-		s, e := dayStart.UTC().Format(time.RFC3339), dayEnd.UTC().Format(time.RFC3339)
-		daily = append(daily, dayStat{
-			Day:      dayStart.Format("01-02"),
-			Posts:    models.QueryInt("SELECT COUNT(1) FROM posts WHERE created_at>=? AND created_at<?", s, e),
-			Comments: models.QueryInt("SELECT COUNT(1) FROM comments WHERE created_at>=? AND created_at<?", s, e),
-			Users:    models.QueryInt("SELECT COUNT(1) FROM users WHERE created_at>=? AND created_at<?", s, e),
+		dayStart := startToday.AddDate(0, 0, -i)
+		days = append(days, dayRange{
+			Label: dayStart.Format("01-02"),
+			Start: dayStart.UTC().Format(time.RFC3339),
+			End:   dayStart.AddDate(0, 0, 1).UTC().Format(time.RFC3339),
 		})
+	}
+	postsDaily := dailyCounts("posts", days)
+	commentsDaily := dailyCounts("comments", days)
+	usersDaily := dailyCounts("users", days)
+	var daily []dayStat
+	for i, d := range days {
+		daily = append(daily, dayStat{Day: d.Label, Posts: postsDaily[i], Comments: commentsDaily[i], Users: usersDaily[i]})
 	}
 	type topPost struct {
 		ID       int64
@@ -283,14 +321,19 @@ func AdminSettings(w http.ResponseWriter, r *http.Request) {
 	for _, k := range keys {
 		s[k] = models.GetSetting(k)
 	}
+	// 密钥永不进入模板数据（插件模板覆盖也读不到），只传“是否已设置”。
+	smtpPassSet, aiKeySet := s["smtp_pass"] != "", s["ai_key"] != ""
+	s["smtp_pass"], s["ai_key"] = "", ""
 	Render(w, r, "admin_layout.html", "pg_admin_settings", map[string]any{
 		"s": s, "themes": themeList(), "err": r.URL.Query().Get("err"),
+		"smtpPassSet": smtpPassSet, "aiKeySet": aiKeySet,
 	})
 }
 
 // AdminSettingsSave 保存设置表单
 func AdminSettingsSave(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermSetting); a == nil {
+	a := requireAdmin(w, r, models.PermSetting)
+	if a == nil {
 		return
 	}
 	_ = r.ParseForm()
@@ -342,11 +385,46 @@ func AdminSettingsSave(w http.ResponseWriter, r *http.Request) {
 			delete(vals, k)
 		}
 	}
+	// 更新源与站点地址可以间接导致代码执行（更新）或重置令牌泄露（site_url），
+	// 只允许超级管理员修改；自定义 settings 管理员保存其它设置不受影响。
+	if a.Role != "super" {
+		delete(vals, "update_url")
+		delete(vals, "update_pubkey")
+		delete(vals, "site_url")
+	}
 	// 站外请求地址必须是 HTTPS，防止被配置成内网地址后触发 SSRF。
 	for _, k := range []string{"update_url", "cloud_api", "cdn_base"} {
 		if v := strings.TrimSpace(vals[k]); v != "" && util.SecureRemoteURL(v) != nil {
 			delete(vals, k)
 		}
+	}
+	valueOrCurrent := func(key string) string {
+		if v, ok := vals[key]; ok {
+			return v
+		}
+		return models.GetSetting(key)
+	}
+	// 更换 AI/SMTP 主机时不得沿用旧密钥：否则持有 settings 权限的账号
+	// 可以把已保存的 Key/密码“验证”到自己的服务器上完成窃取。
+	if oldBase, newBase := models.GetSetting("ai_base"), valueOrCurrent("ai_base"); oldBase != newBase &&
+		r.FormValue("ai_key") == "" && r.FormValue("ai_key_clear") != "1" {
+		msg := "修改 AI 接口地址后需重新输入 API Key（不会把旧 Key 发送到新地址）"
+		if isAJAX(r) {
+			fail(w, http.StatusBadRequest, msg)
+			return
+		}
+		http.Redirect(w, r, "/admin/settings?err="+url.QueryEscape(msg), http.StatusSeeOther)
+		return
+	}
+	if oldHost, newHost := models.GetSetting("smtp_host"), valueOrCurrent("smtp_host"); oldHost != newHost &&
+		r.FormValue("smtp_pass") == "" && r.FormValue("smtp_pass_clear") != "1" {
+		msg := "修改 SMTP 主机后需重新输入密码/授权码（不会把旧密码发送到新地址）"
+		if isAJAX(r) {
+			fail(w, http.StatusBadRequest, msg)
+			return
+		}
+		http.Redirect(w, r, "/admin/settings?err="+url.QueryEscape(msg), http.StatusSeeOther)
+		return
 	}
 	// 更新签名公钥必须是 32 字节 Ed25519 公钥的十六进制。
 	if v := strings.TrimSpace(vals["update_pubkey"]); v != "" {
@@ -356,12 +434,6 @@ func AdminSettingsSave(w http.ResponseWriter, r *http.Request) {
 	}
 	// 保存 AI 配置前做一次真实连通性测试，避免把 /v4 之类的错误地址写进库。
 	// 只在“启用 AI 或修改连接参数”时测试，日常改其它设置不会额外请求上游。
-	valueOrCurrent := func(key string) string {
-		if v, ok := vals[key]; ok {
-			return v
-		}
-		return models.GetSetting(key)
-	}
 	if r.FormValue("ai_enabled") == "1" {
 		base := valueOrCurrent("ai_base")
 		key := valueOrCurrent("ai_key")
@@ -496,20 +568,20 @@ func AdminBackgroundUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	path, err := util.SaveImage(fh)
+	path, err := util.SaveBackground(fh)
 	if err != nil {
 		adminBackgroundPage(w, r, "上传失败："+err.Error())
 		return
 	}
 	old := models.GetSetting("theme_bg")
 	if err := models.SetSetting("theme_bg", path); err != nil {
-		util.RemoveUpload(path)
+		util.RemoveBackground(path)
 		adminBackgroundPage(w, r, "保存失败，请稍后重试")
 		return
 	}
-	// 旧背景若是本站上传文件则清理，外链保持不变（已不再使用）
-	if strings.HasPrefix(old, "/uploads/") && old != path {
-		util.RemoveUpload(old)
+	// 只清理背景专用目录；绝不按 theme_bg 的值删除任意 /uploads/ 文件。
+	if old != path {
+		util.RemoveBackground(old)
 	}
 	http.Redirect(w, r, "/admin/background", http.StatusSeeOther)
 }
@@ -521,9 +593,7 @@ func AdminBackgroundReset(w http.ResponseWriter, r *http.Request) {
 	}
 	old := models.GetSetting("theme_bg")
 	_ = models.SetSetting("theme_bg", "")
-	if strings.HasPrefix(old, "/uploads/") {
-		util.RemoveUpload(old)
-	}
+	util.RemoveBackground(old)
 	http.Redirect(w, r, "/admin/background", http.StatusSeeOther)
 }
 
@@ -1109,7 +1179,8 @@ func AdminAdmins(w http.ResponseWriter, r *http.Request) {
 
 // AdminCreate 添加管理员（custom 角色按勾选的权限组授权）
 func AdminCreate(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermAdmins); a == nil {
+	a := requireAdmin(w, r, models.PermAdmins)
+	if a == nil {
 		return
 	}
 	username := strings.TrimSpace(r.FormValue("username"))
@@ -1124,6 +1195,12 @@ func AdminCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "密码处理失败，请更换密码后重试", http.StatusBadRequest)
 		return
 	}
+	// 只有超级管理员能创建超级管理员；否则持有 admins 权限的自定义管理员
+	// 可以立刻给自己开一个全权限账号，绕过权限组边界。
+	if role == "super" && a.Role != "super" {
+		http.Error(w, "只有超级管理员可以创建超级管理员", http.StatusForbidden)
+		return
+	}
 	if role != "super" {
 		role = "custom"
 	}
@@ -1132,9 +1209,14 @@ func AdminCreate(w http.ResponseWriter, r *http.Request) {
 		var list []string
 		for _, p := range []string{models.PermPosts, models.PermReports, models.PermUsers,
 			models.PermSetting, models.PermNotice, models.PermPlugin, models.PermAPI, models.PermAdmins} {
-			if r.FormValue("perm_"+p) == "1" {
-				list = append(list, p)
+			if r.FormValue("perm_"+p) != "1" {
+				continue
 			}
+			// 不能授予自己都不拥有的权限（超级管理员除外）。
+			if a.Role != "super" && !a.HasPerm(p) {
+				continue
+			}
+			list = append(list, p)
 		}
 		b, _ := json.Marshal(list)
 		perms = string(b)
@@ -1145,10 +1227,11 @@ func AdminCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "创建失败（用户名可能重复）", http.StatusBadRequest)
 		return
 	}
+	auditLog(r, "admin_create", username, "role="+role)
 	http.Redirect(w, r, "/admin/admins", http.StatusSeeOther)
 }
 
-// AdminDelete 删除管理员（不可删除自己）
+// AdminDelete 删除管理员（不可删除自己；非超级管理员不能删除超级管理员）
 func AdminDelete(w http.ResponseWriter, r *http.Request) {
 	a := requireAdmin(w, r, models.PermAdmins)
 	if a == nil {
@@ -1159,12 +1242,27 @@ func AdminDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "管理员 ID 无效", http.StatusBadRequest)
 		return
 	}
-	if id != a.ID {
-		_, _ = database.DB.Exec("DELETE FROM admins WHERE id=?", id)
-	} else {
+	if id == a.ID {
 		http.Error(w, "不能删除当前登录的管理员", http.StatusBadRequest)
 		return
 	}
+	target := models.GetAdminByID(id)
+	if target == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if target.Role == "super" {
+		if a.Role != "super" {
+			http.Error(w, "只有超级管理员可以删除超级管理员", http.StatusForbidden)
+			return
+		}
+		if models.QueryInt("SELECT COUNT(1) FROM admins WHERE role='super'") <= 1 {
+			http.Error(w, "站点至少需要保留一个超级管理员", http.StatusBadRequest)
+			return
+		}
+	}
+	_, _ = database.DB.Exec("DELETE FROM admins WHERE id=?", id)
+	auditLog(r, "admin_delete", target.Username, "role="+target.Role)
 	http.Redirect(w, r, "/admin/admins", http.StatusSeeOther)
 }
 
@@ -1279,13 +1377,18 @@ func AdminPlugins(w http.ResponseWriter, r *http.Request) {
 
 // AdminPluginReload 手动重载应用型插件运行时（修改脚本后无需重启站点）
 func AdminPluginReload(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermPlugin); a == nil {
+	a := requireAdmin(w, r, models.PermPlugin)
+	if a == nil {
 		return
 	}
 	name := r.FormValue("name")
 	p := plugin.Find(name)
 	if p == nil {
 		http.Error(w, "插件不存在", http.StatusNotFound)
+		return
+	}
+	if p.IsApp() && a.Role != "super" {
+		http.Error(w, "只有超级管理员可以重载应用型插件", http.StatusForbidden)
 		return
 	}
 	// 已禁用插件不应被“重载”意外启动
@@ -1326,7 +1429,8 @@ func AdminPluginLogsClear(w http.ResponseWriter, r *http.Request) {
 
 // AdminPluginConfig 保存插件配置（仅接受该插件声明过的字段）
 func AdminPluginConfig(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermPlugin); a == nil {
+	a := requireAdmin(w, r, models.PermPlugin)
+	if a == nil {
 		return
 	}
 	// 音频上传会把请求变成 multipart，这里限制总大小并显式解析
@@ -1338,6 +1442,11 @@ func AdminPluginConfig(w http.ResponseWriter, r *http.Request) {
 	p := plugin.Find(r.FormValue("plugin"))
 	if p == nil {
 		http.Redirect(w, r, "/admin/plugins", http.StatusSeeOther)
+		return
+	}
+	// 应用型插件的配置会直接影响正在运行的第三方代码，仅超级管理员可修改。
+	if p.IsApp() && a.Role != "super" {
+		http.Error(w, "只有超级管理员可以修改应用型插件配置", http.StatusForbidden)
 		return
 	}
 	name := p.Name
@@ -1385,6 +1494,7 @@ func AdminPluginConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	util.Log("info", "插件 %s 配置已更新", name)
+	auditLog(r, "plugin_config", p.Name, "")
 	// 应用型插件：仅在已启用时重载，确保 setup() 读到新配置；禁用插件不得被意外启动。
 	if p.IsApp() && plugin.Enabled(p.Name) {
 		if err := plugin.ReloadApp(p.Dir); err != nil {
@@ -1466,7 +1576,8 @@ func sanitizePluginAsset(v string) string {
 
 // AdminPluginUpload 上传安装插件 zip
 func AdminPluginUpload(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermPlugin); a == nil {
+	// 插件包可能包含应用型 JS 代码（db.admin 等能力），安装入口按超级管理员管理。
+	if a := requireSuper(w, r, models.PermPlugin); a == nil {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 55<<20)
@@ -1493,7 +1604,8 @@ func AdminPluginUpload(w http.ResponseWriter, r *http.Request) {
 // 应用型插件（kind=app）在启用时加载运行时、禁用时卸载；
 // 声明式插件无需加载，按请求即时解析。
 func AdminPluginToggle(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermPlugin); a == nil {
+	a := requireAdmin(w, r, models.PermPlugin)
+	if a == nil {
 		return
 	}
 	p := plugin.Find(r.FormValue("name"))
@@ -1502,6 +1614,12 @@ func AdminPluginToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	on := r.FormValue("on") == "1"
+	// 启用插件会执行第三方代码或向页面注入 HTML/脚本（可影响管理员会话），
+	// 统一只允许超级管理员操作；自定义插件管理员可以查看、禁用与卸载。
+	if on && a.Role != "super" {
+		http.Error(w, "只有超级管理员可以启用插件", http.StatusForbidden)
+		return
+	}
 	plugin.SetEnabled(p.Name, on)
 	if on {
 		if p.IsApp() {
@@ -1603,7 +1721,7 @@ func AdminAbout(w http.ResponseWriter, r *http.Request) {
 
 // AdminUpdate 检查云端最新版本
 func AdminUpdate(w http.ResponseWriter, r *http.Request) {
-	a := requireAdmin(w, r, models.PermSetting)
+	a := requireSuper(w, r, models.PermSetting)
 	if a == nil {
 		return
 	}
@@ -1612,7 +1730,15 @@ func AdminUpdate(w http.ResponseWriter, r *http.Request) {
 	if url != "" && util.SecureRemoteURL(url) != nil {
 		result["error"] = "更新接口地址不安全（必须为 HTTPS）"
 	} else if url != "" {
-		client := &http.Client{Timeout: 10 * time.Second}
+		client := &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return errors.New("重定向次数过多")
+				}
+				return util.SecureRemoteURL(req.URL.String())
+			},
+		}
 		if resp, err := client.Get(url); err == nil {
 			var info struct {
 				Version  string `json:"version"`

@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"clearlove/internal/database"
 	"clearlove/internal/models"
+	"clearlove/internal/plugin"
 	"clearlove/internal/util"
 )
 
@@ -108,59 +110,77 @@ func MyFavoritesPage(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := database.DB.Query(
 		"SELECT post_id FROM favorites WHERE user_id=? ORDER BY id DESC LIMIT 100", u.ID)
-	var cards []Card
+	var ids []int64
 	if err == nil {
 		for rows.Next() {
 			var id int64
-			if rows.Scan(&id) == nil && isVisible(id) {
-				if c := singleCard(id); c != nil && c.ID > 0 {
-					cards = append(cards, *c)
-				}
+			if rows.Scan(&id) == nil {
+				ids = append(ids, id)
 			}
 		}
 		rows.Close()
 	}
+	cards := filterVisibleCards(cardsByIDs(ids))
 	Render(w, r, "layout.html", "pg_favorites", map[string]any{"posts": cards})
 }
 
 // ---------- 热榜 / 搜索 ----------
+
+// hotCache 缓存热榜 ID 列表：排序表达式无法走索引，每次请求都全表排序
+// 会被匿名请求放大成数据库 CPU DoS。60 秒内复用同一份前 50 名。
+var hotCache struct {
+	sync.Mutex
+	ids []int64
+	exp time.Time
+}
+
+// hotIDs 返回热榜前 limit 个帖子 ID（带 60 秒进程内缓存）。
+func hotIDs(limit int) []int64 {
+	hotCache.Lock()
+	defer hotCache.Unlock()
+	if hotCache.ids == nil || time.Now().After(hotCache.exp) {
+		recent := time.Now().Add(-7 * 24 * time.Hour).UTC().Format(time.RFC3339)
+		rows, err := database.DB.Query(`
+			SELECT id FROM posts
+			WHERE status=1
+			ORDER BY (IFNULL(like_count,0)*3 + IFNULL(comment_count,0)*2 + IFNULL(coin_count,0)*5
+			          + CASE WHEN created_at>=? THEN 10 ELSE 0 END) DESC, id DESC
+			LIMIT 50`, recent)
+		if err == nil {
+			ids := make([]int64, 0, 50)
+			for rows.Next() {
+				var id int64
+				if rows.Scan(&id) == nil {
+					ids = append(ids, id)
+				}
+			}
+			rows.Close()
+			hotCache.ids = ids
+		} else if hotCache.ids == nil {
+			hotCache.ids = []int64{}
+		}
+		hotCache.exp = time.Now().Add(time.Minute)
+	}
+	if limit > len(hotCache.ids) {
+		limit = len(hotCache.ids)
+	}
+	return append([]int64(nil), hotCache.ids[:limit]...)
+}
 
 // hotCards 按互动热度排序（近 7 天新帖加权）。
 func hotCards(limit int) []Card {
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
-	recent := time.Now().Add(-7 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	rows, err := database.DB.Query(`
-		SELECT id FROM posts
-		WHERE status=1
-		ORDER BY (IFNULL(like_count,0)*3 + IFNULL(comment_count,0)*2 + IFNULL(coin_count,0)*5
-		          + CASE WHEN created_at>=? THEN 10 ELSE 0 END) DESC, id DESC
-		LIMIT ?`, recent, limit)
-	if err != nil {
-		return []Card{}
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	rows.Close()
-	out := make([]Card, 0, len(ids))
-	for _, id := range ids {
-		if c := singleCard(id); c != nil {
-			out = append(out, *c)
-		}
-	}
-	return out
+	return cardsByIDs(hotIDs(limit))
 }
 
+// escapeLike 使用 '!' 作为 LIKE 转义符：MySQL 的字符串字面量会把反斜杠
+// 当作转义符（ESCAPE '\' 甚至会语法错误），'!' 在 SQLite/MySQL 行为一致。
 func escapeLike(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, "%", `\%`)
-	s = strings.ReplaceAll(s, "_", `\_`)
+	s = strings.ReplaceAll(s, "!", "!!")
+	s = strings.ReplaceAll(s, "%", "!%")
+	s = strings.ReplaceAll(s, "_", "!_")
 	return s
 }
 
@@ -177,11 +197,11 @@ func searchPostIDs(q string, limit int) ([]int64, int64) {
 	var total int64
 	_ = database.DB.QueryRow(`
 		SELECT COUNT(1) FROM posts p LEFT JOIN topics t ON t.id=p.topic_id
-		WHERE p.status=1 AND (p.content LIKE ? ESCAPE '\' OR p.nickname LIKE ? ESCAPE '\' OR t.name LIKE ? ESCAPE '\')`,
+		WHERE p.status=1 AND (p.content LIKE ? ESCAPE '!' OR p.nickname LIKE ? ESCAPE '!' OR t.name LIKE ? ESCAPE '!')`,
 		like, like, like).Scan(&total)
 	rows, err := database.DB.Query(`
 		SELECT p.id FROM posts p LEFT JOIN topics t ON t.id=p.topic_id
-		WHERE p.status=1 AND (p.content LIKE ? ESCAPE '\' OR p.nickname LIKE ? ESCAPE '\' OR t.name LIKE ? ESCAPE '\')
+		WHERE p.status=1 AND (p.content LIKE ? ESCAPE '!' OR p.nickname LIKE ? ESCAPE '!' OR t.name LIKE ? ESCAPE '!')
 		ORDER BY p.id DESC LIMIT ?`, like, like, like, limit)
 	if err != nil {
 		return nil, total
@@ -199,6 +219,10 @@ func searchPostIDs(q string, limit int) ([]int64, int64) {
 
 // SearchPage 搜索结果页（服务端渲染，便于无 JS 使用）。
 func SearchPage(w http.ResponseWriter, r *http.Request) {
+	if !util.RateAllow("searchpage:"+util.ClientIP(r), 30, time.Minute) {
+		http.Error(w, "搜索过于频繁，请稍后再试", http.StatusTooManyRequests)
+		return
+	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	ids, total := searchPostIDs(q, 20)
 	type result struct {
@@ -209,19 +233,39 @@ func SearchPage(w http.ResponseWriter, r *http.Request) {
 		CreatedAt string
 	}
 	results := make([]result, 0, len(ids))
-	for _, id := range ids {
-		p := loadPost(id)
-		if p == nil {
-			continue
+	if len(ids) > 0 {
+		ph, args := buildIN(ids)
+		rows, err := database.DB.Query(`SELECT p.id,IFNULL(p.nickname,'匿名'),IFNULL(p.content,''),
+			IFNULL(t.name,''),IFNULL(p.created_at,'')
+			FROM posts p LEFT JOIN topics t ON t.id=p.topic_id
+			WHERE p.status=1 AND p.id IN (`+ph+`)`, args...)
+		if err == nil {
+			byID := map[int64]result{}
+			for rows.Next() {
+				// 插件 filter.post.visible 同样作用于服务端搜索页。
+				var it result
+				if rows.Scan(&it.ID, &it.Nickname, &it.Content, &it.Topic, &it.CreatedAt) == nil {
+					byID[it.ID] = it
+				}
+			}
+			rows.Close()
+			for _, id := range ids {
+				it, ok := byID[id]
+				if !ok {
+					continue
+				}
+				if plugin.HasApps() &&
+					!plugin.ApplyFilterBool("filter.post.visible", true, map[string]any{"post_id": id}) {
+					continue
+				}
+				content := []rune(it.Content)
+				if len(content) > 160 {
+					content = append(content[:160], '…')
+				}
+				it.Content = string(content)
+				results = append(results, it)
+			}
 		}
-		content := []rune(p.Content)
-		if len(content) > 160 {
-			content = append(content[:160], '…')
-		}
-		results = append(results, result{
-			ID: p.ID, Nickname: p.Nickname, Content: string(content),
-			Topic: models.QueryStr("SELECT name FROM topics WHERE id=?", p.TopicID), CreatedAt: p.CreatedAt,
-		})
 	}
 	Render(w, r, "layout.html", "pg_search", map[string]any{
 		"q": q, "results": results, "total": total,
@@ -235,13 +279,7 @@ func APISearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ids, total := searchPostIDs(r.URL.Query().Get("q"), 20)
-	posts := make([]Card, 0, len(ids))
-	for _, id := range ids {
-		if c := singleCard(id); c != nil {
-			posts = append(posts, *c)
-		}
-	}
-	okJSON(w, map[string]any{"posts": posts, "total": total})
+	okJSON(w, map[string]any{"posts": filterVisibleCards(cardsByIDs(ids)), "total": total})
 }
 
 // TreeHolePage 树洞频道（复用首页瀑布流，限定话题）。
@@ -325,11 +363,27 @@ func MessagesPage(w http.ResponseWriter, r *http.Request) {
 			byPeer[peer].Unread++
 		}
 	}
+	// 批量查会话对方资料，避免每个会话一次用户查询。
+	peers := map[int64][2]string{}
+	if len(order) > 0 {
+		ph, args := buildIN(order)
+		if urows, err := database.DB.Query(
+			"SELECT id,IFNULL(username,''),IFNULL(avatar,'') FROM users WHERE id IN ("+ph+")", args...); err == nil {
+			for urows.Next() {
+				var id int64
+				var name, avatar string
+				if urows.Scan(&id, &name, &avatar) == nil {
+					peers[id] = [2]string{name, avatar}
+				}
+			}
+			urows.Close()
+		}
+	}
 	var convs []convItem
 	for _, peer := range order {
 		it := byPeer[peer]
-		if p := models.GetUserByID(peer); p != nil {
-			it.PeerName, it.Avatar = p.Username, p.Avatar
+		if p, ok := peers[peer]; ok {
+			it.PeerName, it.Avatar = p[0], p[1]
 		} else {
 			it.PeerName = "已注销用户"
 		}
@@ -441,29 +495,89 @@ func ProfileSchoolSave(w http.ResponseWriter, r *http.Request) {
 }
 
 // SchoolsPage 校际榜：按学校统计用户与帖子。
-func SchoolsPage(w http.ResponseWriter, r *http.Request) {
-	rows, err := database.DB.Query(
-		`SELECT IFNULL(school,''), COUNT(1), SUM(CASE WHEN IFNULL(school_verified,0)=1 THEN 1 ELSE 0 END)
-		 FROM users WHERE IFNULL(school,'')<>'' GROUP BY school ORDER BY COUNT(1) DESC LIMIT 100`)
-	type schoolRow struct {
-		Name     string
-		Users    int64
-		Verified int64
-		Posts    int64
+type schoolRow struct {
+	Name     string
+	Users    int64
+	Verified int64
+	Posts    int64
+}
+
+// schoolCache 校际榜聚合较重，公开页面按 60 秒缓存结果集（不含用户个性化数据）。
+var schoolCache struct {
+	sync.Mutex
+	list []schoolRow
+	exp  time.Time
+}
+
+func computeSchools() []schoolRow {
+	byName := map[string]*schoolRow{}
+	order := []string{}
+	get := func(name string) *schoolRow {
+		if s, ok := byName[name]; ok {
+			return s
+		}
+		s := &schoolRow{Name: name}
+		byName[name] = s
+		order = append(order, name)
+		return s
 	}
-	var list []schoolRow
-	if err == nil {
+	if rows, err := database.DB.Query(
+		`SELECT IFNULL(school,''), COUNT(1),
+		        SUM(CASE WHEN IFNULL(school_verified,0)=1 THEN 1 ELSE 0 END)
+		 FROM users WHERE IFNULL(school,'')<>'' GROUP BY school`); err == nil {
 		for rows.Next() {
-			var s schoolRow
-			if rows.Scan(&s.Name, &s.Users, &s.Verified) == nil {
-				s.Posts = models.QueryInt(
-					"SELECT COUNT(1) FROM posts p JOIN users u ON u.id=p.user_id WHERE u.school=? AND p.status=1", s.Name)
-				list = append(list, s)
+			var name string
+			var users, verified int64
+			if rows.Scan(&name, &users, &verified) == nil {
+				s := get(name)
+				s.Users, s.Verified = users, verified
 			}
 		}
 		rows.Close()
 	}
-	sort.SliceStable(list, func(i, j int) bool { return list[i].Posts > list[j].Posts })
+	// 帖数单独聚合，避免 users × posts 交叉连接造成的行放大。
+	if rows, err := database.DB.Query(
+		`SELECT IFNULL(u.school,''), COUNT(1)
+		 FROM posts p JOIN users u ON u.id=p.user_id
+		 WHERE p.status=1 AND IFNULL(u.school,'')<>''
+		 GROUP BY u.school`); err == nil {
+		for rows.Next() {
+			var name string
+			var posts int64
+			if rows.Scan(&name, &posts) == nil {
+				get(name).Posts = posts
+			}
+		}
+		rows.Close()
+	}
+	list := make([]schoolRow, 0, len(order))
+	for _, name := range order {
+		list = append(list, *byName[name])
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].Posts != list[j].Posts {
+			return list[i].Posts > list[j].Posts
+		}
+		return list[i].Users > list[j].Users
+	})
+	if len(list) > 100 {
+		list = list[:100]
+	}
+	return list
+}
+
+func SchoolsPage(w http.ResponseWriter, r *http.Request) {
+	if !util.RateAllow("schools:"+util.ClientIP(r), 60, time.Minute) {
+		http.Error(w, "请求过于频繁，请稍后再试", http.StatusTooManyRequests)
+		return
+	}
+	schoolCache.Lock()
+	if schoolCache.list == nil || time.Now().After(schoolCache.exp) {
+		schoolCache.list = computeSchools()
+		schoolCache.exp = time.Now().Add(time.Minute)
+	}
+	list := schoolCache.list
+	schoolCache.Unlock()
 	Render(w, r, "layout.html", "pg_schools", map[string]any{"schools": list})
 }
 
@@ -488,16 +602,17 @@ func TasksPage(w http.ResponseWriter, r *http.Request) {
 	today := models.Today()
 	startLocal := time.Now()
 	start := time.Date(startLocal.Year(), startLocal.Month(), startLocal.Day(), 0, 0, 0, 0, startLocal.Location()).UTC().Format(time.RFC3339)
-	var loginDay, postDay string
+	var loginDay, postDay, likeDay string
 	var likeCount int
-	_ = database.DB.QueryRow("SELECT IFNULL(exp_login_day,''),IFNULL(exp_post_day,''),IFNULL(exp_like_count,0) FROM users WHERE id=?", u.ID).
-		Scan(&loginDay, &postDay, &likeCount)
+	_ = database.DB.QueryRow(
+		"SELECT IFNULL(exp_login_day,''),IFNULL(exp_post_day,''),IFNULL(exp_like_day,''),IFNULL(exp_like_count,0) FROM users WHERE id=?", u.ID).
+		Scan(&loginDay, &postDay, &likeDay, &likeCount)
 	todayPosts := models.QueryInt("SELECT COUNT(1) FROM posts WHERE user_id=? AND created_at>=?", u.ID, start)
 	todayComments := models.QueryInt("SELECT COUNT(1) FROM comments WHERE user_id=? AND created_at>=?", u.ID, start)
 	tasks := []TaskItem{
 		{Name: "每日登录", Desc: "今天登录站点即可获得经验", Done: loginDay == today, Reward: "+5 经验", Link: "/"},
 		{Name: "发布一条帖子", Desc: "分享今天的心情或故事", Done: postDay == today, Reward: "+10 经验", Link: "/compose"},
-		{Name: "给喜欢的帖子点赞", Desc: "点赞 3 条帖子", Done: likeCount >= 3 || todayComments > 0, Reward: "+3 经验", Link: "/hot"},
+		{Name: "给喜欢的帖子点赞", Desc: "点赞 3 条帖子", Done: likeDay == today && likeCount >= 3, Reward: "+3 经验", Link: "/hot"},
 		{Name: "参与评论", Desc: "在任意帖子下留下评论", Done: todayComments > 0, Reward: "+5 经验", Link: "/hot"},
 	}
 	Render(w, r, "layout.html", "pg_tasks", map[string]any{
@@ -536,8 +651,12 @@ func ShopPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login?next=/shop", http.StatusFound)
 		return
 	}
+	// 购买状态放进主查询，绝不能在 rows.Next() 循环内再查数据库：
+	// SQLite 只有 4 条连接，循环内查询会耗尽连接池并造成全站死锁。
 	rows, err := database.DB.Query(
-		"SELECT id,name,IFNULL(description,''),cost_tenths,IFNULL(badge,'') FROM shop_items WHERE enabled=1 ORDER BY cost_tenths,id")
+		`SELECT s.id,s.name,IFNULL(s.description,''),s.cost_tenths,IFNULL(s.badge,''),
+		        (SELECT COUNT(1) FROM shop_purchases p WHERE p.user_id=? AND p.item_id=s.id)
+		 FROM shop_items s WHERE s.enabled=1 ORDER BY s.cost_tenths, s.id`, u.ID)
 	type item struct {
 		ID    int64
 		Name  string
@@ -550,8 +669,9 @@ func ShopPage(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		for rows.Next() {
 			var it item
-			if rows.Scan(&it.ID, &it.Name, &it.Desc, &it.Cost, &it.Badge) == nil {
-				it.Owned = models.QueryInt("SELECT COUNT(1) FROM shop_purchases WHERE user_id=? AND item_id=?", u.ID, it.ID) > 0
+			var owned int64
+			if rows.Scan(&it.ID, &it.Name, &it.Desc, &it.Cost, &it.Badge, &owned) == nil {
+				it.Owned = owned > 0
 				items = append(items, it)
 			}
 		}
@@ -593,6 +713,21 @@ func ShopBuy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	// 先原子占用购买记录再扣款：唯一索引 (user_id,item_id) 让并发请求只有
+	// 一个能插入成功，失败方回滚且不会重复扣币。
+	claim, err := tx.Exec(
+		`INSERT INTO shop_purchases(user_id,item_id,cost_tenths,created_at)
+		 SELECT ?,?,?,? WHERE NOT EXISTS (
+		   SELECT 1 FROM shop_purchases WHERE user_id=? AND item_id=?)`,
+		u.ID, id, cost, models.Now(), u.ID, id)
+	if err != nil {
+		http.Redirect(w, r, "/shop?msg="+urlQueryEscape("你已经拥有该物品"), http.StatusSeeOther)
+		return
+	}
+	if n, _ := claim.RowsAffected(); n == 0 {
+		http.Redirect(w, r, "/shop?msg="+urlQueryEscape("你已经拥有该物品"), http.StatusSeeOther)
+		return
+	}
 	res, err := tx.Exec(
 		"UPDATE users SET coin_tenths=coin_tenths-? WHERE id=? AND IFNULL(coin_tenths,0)>=?", cost, u.ID, cost)
 	if err != nil {
@@ -601,12 +736,6 @@ func ShopBuy(w http.ResponseWriter, r *http.Request) {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		http.Redirect(w, r, "/shop?msg="+urlQueryEscape("硬币不足，先去互动赚取吧"), http.StatusSeeOther)
-		return
-	}
-	if _, err := tx.Exec(
-		"INSERT INTO shop_purchases(user_id,item_id,cost_tenths,created_at) VALUES(?,?,?,?)",
-		u.ID, id, cost, models.Now()); err != nil {
-		http.Error(w, "购买失败", http.StatusInternalServerError)
 		return
 	}
 	if badge != "" {

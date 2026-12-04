@@ -326,7 +326,7 @@ func TestPluginFiltersTemplateAndLogs(t *testing.T) {
 	writeFile(t, filepath.Join(pluginDir, "plugin.json"), `{
 	  "kind": "app", "name": "fx", "slug": "fx", "version": "1.0.0",
 	  "runtime": { "engine": "js", "entry": "main.js", "timeout_ms": 800 },
-	  "permissions": ["db", "cache"]
+	  "permissions": ["db", "cache", "ui.admin"]
 	}`)
 	writeFile(t, filepath.Join(pluginDir, "main.js"), `
 	  function setup() {
@@ -414,4 +414,3 @@ func TestPluginFiltersTemplateAndLogs(t *testing.T) {
 
 // TestAppPluginHTTPIntegration 端到端验证应用型插件：
 // 完整路由链（中间件 + 插件分发 + 鉴权）与站点模板渲染。
-

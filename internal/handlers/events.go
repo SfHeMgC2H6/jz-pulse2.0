@@ -138,6 +138,10 @@ func addPostEvent(postID, authorID int64, nickname, content string) {
 	if postID <= 0 {
 		return
 	}
+	// 匿名帖不广播真实作者 ID，避免客户端从事件流反推账号。
+	if strings.TrimSpace(nickname) == "匿名" {
+		authorID = 0
+	}
 	addEvent("post", postID, authorID, 0, 0, nickname, content)
 }
 
@@ -187,7 +191,8 @@ func addTipEvent(postID, fromID, toID int64, coins int, actor string) {
 
 // addEvent 写入事件；失败只记日志，不影响发帖/评论/点赞/投币。
 func addEvent(eventType string, postID, actorID, toUserID, refID int64, actor, excerpt string) {
-	if database.DB == nil || postID <= 0 || eventType == "" {
+	// 私信事件没有关联帖子，post_id=0 是合法值。
+	if database.DB == nil || eventType == "" || (postID <= 0 && eventType != "message") {
 		return
 	}
 	_, err := database.DB.Exec(

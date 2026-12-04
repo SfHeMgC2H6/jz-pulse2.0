@@ -38,7 +38,7 @@ func AdminAuditPage(w http.ResponseWriter, r *http.Request) {
 	            FROM audit_logs`
 	var args []any
 	if q != "" {
-		sqlText += " WHERE action LIKE ? OR target LIKE ? OR admin_name LIKE ?"
+		sqlText += " WHERE action LIKE ? ESCAPE '!' OR target LIKE ? ESCAPE '!' OR admin_name LIKE ? ESCAPE '!'"
 		like := "%" + escapeLike(q) + "%"
 		args = append(args, like, like, like)
 	}

@@ -37,6 +37,9 @@ func safeNextPath(next string) string {
 // Go 正则不支持 \u 转义，使用 \x{...} 表示中文区间
 var usernameRe = regexp.MustCompile(`^[\w\x{4e00}-\x{9fa5}]{3,20}$`)
 
+// loginDummyHash 用于账号不存在时的等时 bcrypt 比较（防止用户名枚举）。
+var loginDummyHash = util.HashPassword("clv-dummy-password-" + util.RandomHex(8))
+
 // ---------- 通用失败计数（防爆破/轰炸，进程内内存态） ----------
 
 type tryEntry struct {
@@ -116,9 +119,10 @@ func LoginSubmit(w http.ResponseWriter, r *http.Request) {
 	ip := util.ClientIP(r)
 	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
-	// IP + 用户名双维度限流，防在线爆破（用户名维度防止攻击者换 IP 打同一账号）
+	// IP + 用户名双维度限流，防在线爆破。用户名维度加入 IP，避免任意访客
+	// 用 10 次错误尝试把别人的账号全局锁死（账号锁定 DoS）。
 	if !util.RateAllow("login-ip:"+ip, 20, 10*time.Minute) ||
-		!util.RateAllow("login-user:"+strings.ToLower(username), 10, 10*time.Minute) {
+		!util.RateAllow("login-user:"+strings.ToLower(username)+"|"+ip, 10, 10*time.Minute) {
 		Render(w, r, "layout.html", "pg_login", map[string]any{"err": "尝试次数过多，请 10 分钟后再试"})
 		return
 	}
@@ -128,7 +132,13 @@ func LoginSubmit(w http.ResponseWriter, r *http.Request) {
 	var ver int64
 	err := database.DB.QueryRow("SELECT id,password,status,IFNULL(session_version,0) FROM users WHERE username=?", username).
 		Scan(&id, &hash, &status, &ver)
-	if err != nil || !util.CheckPassword(hash, password) {
+	if err != nil {
+		// 账号不存在时也执行一次 bcrypt，避免响应时间泄露用户名是否存在。
+		_ = util.CheckPassword(loginDummyHash, password)
+		Render(w, r, "layout.html", "pg_login", map[string]any{"err": "用户名或密码错误"})
+		return
+	}
+	if !util.CheckPassword(hash, password) {
 		Render(w, r, "layout.html", "pg_login", map[string]any{"err": "用户名或密码错误"})
 		return
 	}
@@ -267,6 +277,11 @@ func codeValid(expRFC string) bool {
 
 // RegisterCode 发送注册验证码（POST /api/register-code）
 func RegisterCode(w http.ResponseWriter, r *http.Request) {
+	// 关闭注册时不再发送验证码，避免被当作免费的任意邮箱轰炸通道。
+	if models.GetSetting("allow_register") != "1" {
+		fail(w, 403, "站点已关闭注册")
+		return
+	}
 	host := models.GetSetting("smtp_host")
 	if host == "" {
 		fail(w, 400, "站点未配置邮箱服务，无需验证码")
@@ -295,8 +310,9 @@ func RegisterCode(w http.ResponseWriter, r *http.Request) {
 		fail(w, 429, "发送过于频繁，请稍后再试")
 		return
 	}
+	// 已注册邮箱不发送验证码，但统一返回成功，避免该接口变成邮箱枚举 oracle。
 	if models.QueryInt("SELECT COUNT(1) FROM users WHERE email=?", email) > 0 {
-		fail(w, 400, "该邮箱已注册")
+		okJSON(w, map[string]any{"msg": "验证码已发送，请查收邮箱"})
 		return
 	}
 	code := fmt.Sprintf("%06d", randomInt(1000000))

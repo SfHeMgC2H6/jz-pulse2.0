@@ -80,7 +80,21 @@
       'X-Requested-With': 'XMLHttpRequest'
     }, opts.headers || {});
     return fetch(url, opts).then(function (r) {
-      return r.json().catch(function () { return { ok: r.ok }; });
+      return r.text().then(function (t) {
+        if (!t) return { ok: r.ok };
+        try {
+          return JSON.parse(t);
+        } catch (e) {
+          // 会话过期时后端可能 302 到登录页，fetch 会跟随并返回 200 HTML。
+          // 不能把这种情况当成成功，否则后台轮询/按钮会永久卡住。
+          return {
+            ok: false,
+            status: r.status,
+            msg: (r.redirected || r.status === 401 || r.status === 403)
+              ? '登录状态已失效，请刷新页面后重试' : '服务器返回了非 JSON 响应'
+          };
+        }
+      });
     });
   }
 
@@ -818,13 +832,7 @@
     function commentNode(c, isReply) {
       var item = el('div', 'comment-item' + (isReply ? ' reply-item' : ''));
       if (c.id) item.dataset.id = c.id;
-      if (c.avatar) {
-        var img = el('img', 'avatar small');
-        img.src = c.avatar; img.alt = c.nickname || '';
-        item.appendChild(img);
-      } else {
-        item.appendChild(el('span', 'avatar small', (c.nickname || '匿')[0]));
-      }
+      item.appendChild(avatarEl(c.nickname, c.avatar, 'small'));
       var body = el('div', 'comment-body');
       var nick = el('span', 'nickname', c.nickname || '匿名');
       body.appendChild(nick);
@@ -2315,6 +2323,7 @@
     btn.addEventListener('click', function () {
       if (localStorage.getItem('clv_notify') === '1') {
         localStorage.removeItem('clv_notify');
+        stopEventPolling();
         render();
         return;
       }
@@ -2331,17 +2340,25 @@
   }
 
   var eventCursor = 0, eventTimer = null;
+  function stopEventPolling() {
+    if (eventTimer) { clearTimeout(eventTimer); eventTimer = null; }
+  }
   function startEventPolling() {
     if (eventTimer) return;
     api('/api/v1/events?latest=1').then(function (r) {
       if (r && r.ok) eventCursor = r.cursor || 0;
       var tick = function () {
+        // 用户关闭通知后，进行中的轮询也不能继续弹通知。
+        if (localStorage.getItem('clv_notify') !== '1' || Notification.permission !== 'granted') {
+          stopEventPolling();
+          return;
+        }
         api('/api/v1/events?after=' + eventCursor + '&limit=20').then(function (res) {
           if (!res || !res.ok) return;
           (res.events || []).forEach(function (ev) {
             if (!ev || !ev.id) return;
             eventCursor = Math.max(eventCursor, ev.id);
-            if (Notification.permission !== 'granted') return;
+            if (localStorage.getItem('clv_notify') !== '1' || Notification.permission !== 'granted') return;
             var title = { comment: '新评论', mention: '有人提到了你', message: '新私信', like: '新点赞', tip: '收到投币', post: '新帖子' }[ev.type] || '新消息';
             var body = (ev.actor ? ev.actor + '：' : '') + (ev.excerpt || '');
             try {

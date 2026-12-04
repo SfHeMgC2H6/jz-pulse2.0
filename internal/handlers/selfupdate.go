@@ -63,7 +63,7 @@ type updateInfo struct {
 
 // AdminUpdateApply 执行一键更新（POST /admin/update/apply）
 func AdminUpdateApply(w http.ResponseWriter, r *http.Request) {
-	a := requireAdmin(w, r, models.PermSetting)
+	a := requireSuper(w, r, models.PermSetting)
 	if a == nil {
 		return
 	}
@@ -213,6 +213,7 @@ func applySelfUpdate(w http.ResponseWriter, r *http.Request, a *models.Admin) {
 		return
 	}
 	util.Log("info", "管理员 %s（#%d）执行一键更新：%s -> %s", a.Username, a.ID, config.Version, info.Version)
+	auditLog(r, "self_update", info.Version, "from="+config.Version+" sha256="+wantSum[:12])
 
 	// 8) 先应答，再原地换载新二进制（syscall.Exec，同 PID）
 	okJSON(w, map[string]any{

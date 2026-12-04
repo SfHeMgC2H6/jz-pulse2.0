@@ -168,7 +168,11 @@ func Render(w http.ResponseWriter, r *http.Request, layout, page string, data ma
 	data["canFood"] = false
 	data["tippedAuthors"] = []int64{}
 	if u != nil {
-		data["user"] = u
+		// 模板与插件模板覆盖都能读取 data；不要把密码哈希/邮箱交给模板。
+		uu := *u
+		uu.Password = ""
+		uu.Email = ""
+		data["user"] = &uu
 		data["myLevel"] = models.LevelForExp(u.Exp)
 		data["canFood"] = data["myLevel"].(models.LevelInfo).Num >= 2
 		// 已投过币的作者（同一用户对同一作者永久只允许一次）
@@ -196,7 +200,6 @@ func Render(w http.ResponseWriter, r *http.Request, layout, page string, data ma
 	data["unreadMessages"] = int64(0)
 	if u != nil {
 		data["unreadMessages"] = unreadMessageCount(u.ID)
-		data["myBadges"] = DisplayUserBadges(u)
 	}
 	// Open Graph 默认值（帖子详情等页面可覆盖）
 	if _, ok := data["ogTitle"]; !ok {
@@ -205,9 +208,14 @@ func Render(w http.ResponseWriter, r *http.Request, layout, page string, data ma
 	if _, ok := data["ogDesc"]; !ok {
 		data["ogDesc"] = "记录校园里的每一份心动"
 	}
-	// 后台布局依赖 .admin 渲染侧边菜单与管理条，必须在此统一注入
+	// 后台布局依赖 .admin 渲染侧边菜单与管理条，必须在此统一注入。
+	// 同样使用去掉密码哈希的副本，防止插件模板覆盖读取凭据。
+	adminCanSeePluginUI := false
 	if a := CurrentAdmin(r); a != nil {
-		data["admin"] = a
+		aa := *a
+		aa.Password = ""
+		data["admin"] = &aa
+		adminCanSeePluginUI = a.Role == "super" || a.HasPerm(models.PermPlugin)
 	}
 
 	// 插件 UI 注入点：A 型静态片段 + B 型（应用型）动态渲染
@@ -216,11 +224,19 @@ func Render(w http.ResponseWriter, r *http.Request, layout, page string, data ma
 	data["footer_html"] = template.HTML(plugin.SlotHTML("footer_html", slotData))
 	data["head_end"] = template.HTML(plugin.SlotHTML("head.end", slotData))
 	data["body_end"] = template.HTML(plugin.SlotHTML("body.end", slotData))
-	data["admin_head_end"] = template.HTML(plugin.SlotHTML("admin.head.end", slotData))
-	data["admin_body_end"] = template.HTML(plugin.SlotHTML("admin.body.end", slotData))
-	data["admin_sidebar_after"] = template.HTML(plugin.SlotHTML("admin.sidebar.after", slotData))
-	data["admin_settings_after"] = template.HTML(plugin.SlotHTML("admin.settings.after", slotData))
-	data["admin_dashboard_after"] = template.HTML(plugin.SlotHTML("admin.dashboard.after", slotData))
+	// 后台插槽里的 HTML/脚本以管理员会话执行；只注入给拥有插件管理权限
+	// （或超级管理员）的账号，避免低权限管理员被插件注入内容读取后台页面。
+	adminSlot := func(name string) template.HTML {
+		if !adminCanSeePluginUI {
+			return ""
+		}
+		return template.HTML(plugin.SlotHTML(name, slotData))
+	}
+	data["admin_head_end"] = adminSlot("admin.head.end")
+	data["admin_body_end"] = adminSlot("admin.body.end")
+	data["admin_sidebar_after"] = adminSlot("admin.sidebar.after")
+	data["admin_settings_after"] = adminSlot("admin.settings.after")
+	data["admin_dashboard_after"] = adminSlot("admin.dashboard.after")
 	data["comments_after"] = template.HTML(plugin.SlotHTML("comments.after", slotData))
 	data["compose_after"] = template.HTML(plugin.SlotHTML("compose.after", slotData))
 	data["profile_after"] = template.HTML(plugin.SlotHTML("profile.after", slotData))
@@ -414,5 +430,19 @@ func requireAdmin(w http.ResponseWriter, r *http.Request, perm string) *models.A
 		return nil
 	}
 	noStore(w)
+	return a
+}
+
+// requireSuper 高风险操作（备份/迁移/自更新/插件代码执行）只允许超级管理员：
+// 自定义管理员即使拥有 settings/plugins 权限，也不能通过这些入口接管站点。
+func requireSuper(w http.ResponseWriter, r *http.Request, perm string) *models.Admin {
+	a := requireAdmin(w, r, perm)
+	if a == nil {
+		return nil
+	}
+	if a.Role != "super" {
+		http.Error(w, "仅超级管理员可执行此操作", http.StatusForbidden)
+		return nil
+	}
 	return a
 }

@@ -62,9 +62,12 @@
 | `/admin/food` 必吃榜管理 | posts |
 | `/admin/bans` 封禁管理（期限/解除） | users |
 | `/admin/audit` 审计日志 | admins |
-| `/admin/backup` 备份恢复 | settings |
+| `/admin/backup` 备份恢复 | 仅超级管理员（备份含会话密钥） |
+| `/admin/migrate` 旧版迁移 | 仅超级管理员 |
+| `/admin/update` 一键更新 | 仅超级管理员 |
 | `/admin/shop` 商城管理 | settings |
 
+插件上传/安装/启用、应用型插件重载与配置同样仅限超级管理员。
 关键管理操作会写入 `audit_logs`。
 
 ## 8. 备份 / 恢复

@@ -3,6 +3,7 @@ package models
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"clearlove/internal/database"
@@ -84,7 +85,9 @@ func TipPost(postID, fromID int64, coins int, withLike bool, fingerprint string)
 
 	var toID int64
 	var status int
-	if err := tx.QueryRow("SELECT user_id,status FROM posts WHERE id=?", postID).Scan(&toID, &status); err != nil {
+	var nickname string
+	if err := tx.QueryRow("SELECT user_id,status,IFNULL(nickname,'匿名') FROM posts WHERE id=?", postID).
+		Scan(&toID, &status, &nickname); err != nil {
 		return nil, fmt.Errorf("帖子不存在")
 	}
 	if status != 1 {
@@ -92,6 +95,10 @@ func TipPost(postID, fromID int64, coins int, withLike bool, fingerprint string)
 	}
 	if toID <= 0 {
 		return nil, fmt.Errorf("该帖没有绑定账号，无法投币")
+	}
+	// 匿名帖禁止投币：投币响应会返回作者 ID，等于把匿名账号暴露给投币人。
+	if strings.TrimSpace(nickname) == "匿名" {
+		return nil, fmt.Errorf("匿名帖子不接受投币")
 	}
 	if toID == fromID {
 		return nil, fmt.Errorf("不能给自己的帖子投币")

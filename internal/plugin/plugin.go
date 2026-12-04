@@ -845,8 +845,14 @@ func validTableName(name string) bool { return tableNameRe.MatchString(name) }
 // Enabled 插件是否已启用（按展示名）。
 func Enabled(name string) bool { return enabledSet()[name] }
 
+// enabledMu 保护 enabled_plugins 的读-改-写；两个并发启用/禁用操作
+// 否则会互相覆盖，导致刚启用的插件被另一次写入丢掉。
+var enabledMu sync.Mutex
+
 // SetEnabled 启用/禁用插件
 func SetEnabled(name string, on bool) {
+	enabledMu.Lock()
+	defer enabledMu.Unlock()
 	set := enabledSet()
 	if on {
 		set[name] = true
@@ -927,17 +933,33 @@ func Notify(event string, payload map[string]any) {
 		}
 		for _, h := range p.Hooks {
 			if h.Hook == event && h.Type == "http" && h.URL != "" {
-				go postWebhook(h.URL, event, payload)
+				go postWebhook(p, h.URL, event, payload)
 			}
 		}
 	}
 }
 
-func postWebhook(url, event string, payload map[string]any) {
+func postWebhook(p *Plugin, url, event string, payload map[string]any) {
+	// 声明式 http 钩子与应用型 clv.http 使用同一套 SSRF 防护：
+	// 拒绝内网/环回地址并在每次重定向时复查（除非插件显式声明 net.local）。
+	allowLocal := p != nil && p.HasPermission("net.local")
+	if err := guardSSRF(url, allowLocal); err != nil {
+		util.Log("warn", "插件 Webhook %s 地址被拒绝: %v", event, err)
+		return
+	}
 	// 拷贝后再补充元数据字段：payload 会被多个 webhook goroutine 与内核共享，
 	// 直接写入原 map 会触发并发写 panic
 	body, _ := json.Marshal(withMeta(event, payload))
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{DialContext: ssrfGuardedDial(allowLocal)},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			return guardSSRF(req.URL.String(), allowLocal)
+		},
+	}
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return

@@ -22,35 +22,35 @@ import (
 	"clearlove/internal/util"
 )
 
-// sqliteDBPath 与 database.Connect 的默认路径保持一致。
-func sqliteDBPath() string {
-	p := config.Cfg.SQLitePath
-	if p == "" || p == "data/clearlove.db" {
-		p = filepath.Join(config.Cfg.DataDir, "clearlove.db")
+// backupDBEntry 返回备份包中的 clearlove.db 条目，不存在时返回 nil。
+func backupDBEntry(files []*zip.File) *zip.File {
+	for _, f := range files {
+		if strings.TrimPrefix(f.Name, "./") == "clearlove.db" {
+			return f
+		}
 	}
-	return p
+	return nil
 }
 
 // AdminBackupPage 备份页。
 func AdminBackupPage(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermSetting); a == nil {
+	if a := requireSuper(w, r, models.PermSetting); a == nil {
 		return
 	}
 	pending := filepath.Join(config.Cfg.DataDir, "pending-restore.zip")
 	_, err := os.Stat(pending)
 	Render(w, r, "admin_layout.html", "pg_admin_backup", map[string]any{
-		"driver":        database.Driver,
-		"pending":       err == nil,
-		"sqlite":        database.Driver == "sqlite",
-		"restored":      r.URL.Query().Get("restored") == "1",
-		"pendingPath":   pending,
-		"backupEnabled": true,
+		"driver":      database.Driver,
+		"pending":     err == nil,
+		"sqlite":      database.Driver == "sqlite",
+		"restored":    r.URL.Query().Get("restored") == "1",
+		"pendingPath": pending,
 	})
 }
 
 // AdminBackupDownload 下载备份 zip。
 func AdminBackupDownload(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermSetting); a == nil {
+	if a := requireSuper(w, r, models.PermSetting); a == nil {
 		return
 	}
 	auditLog(r, "backup_download", "", "下载站点备份")
@@ -64,7 +64,7 @@ func AdminBackupDownload(w http.ResponseWriter, r *http.Request) {
 	if database.Driver == "sqlite" {
 		// 先把 WAL 合并进主库，保证备份文件自洽。
 		_, _ = database.DB.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
-		if err := addZipFile(zw, sqliteDBPath(), "clearlove.db"); err != nil {
+		if err := addZipFile(zw, database.SQLitePath(), "clearlove.db"); err != nil {
 			util.Log("error", "备份数据库失败: %v", err)
 		}
 		if err := addZipFile(zw, config.Cfg.File(), "config.json"); err != nil && !os.IsNotExist(err) {
@@ -85,14 +85,14 @@ func AdminBackupDownload(w http.ResponseWriter, r *http.Request) {
 
 // AdminBackupRestore 上传备份包，验证后保存为待恢复文件（需停服执行 CLI）。
 func AdminBackupRestore(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermSetting); a == nil {
+	if a := requireSuper(w, r, models.PermSetting); a == nil {
 		return
 	}
 	if database.Driver != "sqlite" {
 		http.Error(w, "在线恢复目前仅支持 SQLite；MySQL 请使用 mysqldump/mysql 命令行恢复", http.StatusBadRequest)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<30)
+	r.Body = http.MaxBytesReader(w, r.Body, util.MaxRestoreUploadBytes)
 	f, fh, err := r.FormFile("file")
 	if err != nil {
 		http.Error(w, "请选择备份压缩包", http.StatusBadRequest)
@@ -106,13 +106,13 @@ func AdminBackupRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
-	if _, err := io.Copy(tmp, io.LimitReader(f, 1<<30)); err != nil {
+	if _, err := io.Copy(tmp, io.LimitReader(f, util.MaxRestoreUploadBytes)); err != nil {
 		tmp.Close()
 		http.Error(w, "读取备份包失败", http.StatusBadRequest)
 		return
 	}
 	tmp.Close()
-	if fh.Size > 0 && fh.Size > 1<<30 {
+	if fh.Size > util.MaxRestoreUploadBytes {
 		http.Error(w, "备份包不能超过 1GB", http.StatusBadRequest)
 		return
 	}
@@ -129,6 +129,37 @@ func AdminBackupRestore(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/backup?restored=1", http.StatusSeeOther)
 }
 
+const (
+	maxBackupEntries      = 20000
+	maxBackupFileBytes    = 256 << 20 // 单个条目
+	maxBackupTotalBytes   = 2 << 30   // 解压后总量（防 zip 炸弹）
+	maxBackupDatabaseSize = 512 << 20
+)
+
+// checkZipLimits 限制备份包条目数量与解压后体积，防止 zip 炸弹拖垮磁盘/内存。
+func checkZipLimits(files []*zip.File) error {
+	if len(files) > maxBackupEntries {
+		return fmt.Errorf("压缩包条目过多")
+	}
+	var total uint64
+	for _, f := range files {
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("压缩包内含符号链接")
+		}
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		if f.UncompressedSize64 > maxBackupFileBytes {
+			return fmt.Errorf("压缩包内文件 %s 过大", f.Name)
+		}
+		total += f.UncompressedSize64
+		if total > maxBackupTotalBytes {
+			return fmt.Errorf("压缩包解压后总大小超过上限")
+		}
+	}
+	return nil
+}
+
 // validateBackupZip 校验 zip 内存在可打开的 SQLite 数据库。
 func validateBackupZip(zipPath string) error {
 	zr, err := zip.OpenReader(zipPath)
@@ -136,15 +167,15 @@ func validateBackupZip(zipPath string) error {
 		return fmt.Errorf("不是有效的 zip")
 	}
 	defer zr.Close()
-	var dbFile *zip.File
-	for _, f := range zr.File {
-		if strings.TrimPrefix(f.Name, "./") == "clearlove.db" {
-			dbFile = f
-			break
-		}
+	if err := checkZipLimits(zr.File); err != nil {
+		return err
 	}
+	dbFile := backupDBEntry(zr.File)
 	if dbFile == nil {
 		return fmt.Errorf("压缩包中缺少 clearlove.db")
+	}
+	if dbFile.UncompressedSize64 > maxBackupDatabaseSize {
+		return fmt.Errorf("数据库文件过大")
 	}
 	rc, err := dbFile.Open()
 	if err != nil {
@@ -254,17 +285,17 @@ func RestoreFromZip(zipPath string) error {
 		return fmt.Errorf("打开备份包失败: %w", err)
 	}
 	defer zr.Close()
-	var dbFile *zip.File
-	for _, f := range zr.File {
-		if strings.TrimPrefix(f.Name, "./") == "clearlove.db" {
-			dbFile = f
-			break
-		}
+	if err := checkZipLimits(zr.File); err != nil {
+		return err
 	}
+	dbFile := backupDBEntry(zr.File)
 	if dbFile == nil {
 		return fmt.Errorf("备份包中缺少 clearlove.db")
 	}
-	dbPath := sqliteDBPath()
+	if dbFile.UncompressedSize64 > maxBackupDatabaseSize {
+		return fmt.Errorf("数据库文件过大")
+	}
+	dbPath := database.SQLitePath()
 	backup := dbPath + ".before-restore-" + time.Now().Format("20060102-150405")
 	if _, err := os.Stat(dbPath); err == nil {
 		if err := os.Rename(dbPath, backup); err != nil {
@@ -285,7 +316,7 @@ func RestoreFromZip(zipPath string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(dst, rc); err != nil {
+	if _, err := io.Copy(dst, io.LimitReader(rc, maxBackupDatabaseSize+1)); err != nil {
 		dst.Close()
 		return err
 	}
@@ -303,6 +334,7 @@ func RestoreFromZip(zipPath string) error {
 	test.Close()
 	// 恢复上传目录（仅写 uploads/ 前缀，拒绝路径穿越）
 	base := filepath.Clean(config.Cfg.UploadDir)
+	var restoredBytes int64
 	for _, f := range zr.File {
 		name := filepath.ToSlash(strings.TrimPrefix(f.Name, "./"))
 		if !strings.HasPrefix(name, "uploads/") || f.FileInfo().IsDir() || strings.Contains(name, "..") {
@@ -322,8 +354,13 @@ func RestoreFromZip(zipPath string) error {
 		}
 		out, err := os.Create(target)
 		if err == nil {
-			_, _ = io.Copy(out, io.LimitReader(rc, 100<<20))
+			n, _ := io.Copy(out, io.LimitReader(rc, 100<<20))
 			out.Close()
+			restoredBytes += n
+			if restoredBytes > maxBackupTotalBytes {
+				rc.Close()
+				return fmt.Errorf("恢复内容超过大小上限")
+			}
 		}
 		rc.Close()
 	}

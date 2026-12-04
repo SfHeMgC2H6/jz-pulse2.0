@@ -9,9 +9,17 @@ package plugin
 
 import (
 	"context"
+	"sync/atomic"
 
 	"clearlove/internal/models"
+	"clearlove/internal/util"
 )
+
+// maxEmitInflight 限制事件回调的并发数。插件在事件处理里再次 clv.emit
+// 同一事件会不断派生 goroutine；没有上限时一次自触发即可拖垮进程。
+const maxEmitInflight = 256
+
+var emitInflight atomic.Int64
 
 func withMeta(event string, payload map[string]any) map[string]any {
 	out := make(map[string]any, len(payload)+2)
@@ -33,7 +41,13 @@ func Emit(event string, payload map[string]any) {
 		if h.App == nil || h.App.Worker == nil || h.App.Worker.Closed() {
 			continue
 		}
+		if emitInflight.Load() >= maxEmitInflight {
+			util.Log("warn", "插件事件 %s 并发回调过多，已丢弃本次投递", event)
+			continue
+		}
+		emitInflight.Add(1)
 		go func() {
+			defer emitInflight.Add(-1)
 			ctx, cancel := context.WithTimeout(context.Background(), h.App.Plugin.Timeout())
 			defer cancel()
 			_, err := h.App.Worker.Do(ctx, func(rt *jsRuntime) (any, error) {

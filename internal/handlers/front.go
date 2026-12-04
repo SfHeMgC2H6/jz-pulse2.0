@@ -3,6 +3,7 @@
 package handlers
 
 import (
+	"database/sql"
 	"net/http"
 	"path"
 	"strconv"
@@ -28,8 +29,9 @@ type adminTry struct {
 }
 
 var (
-	adminTryMu sync.Mutex
-	adminTries = map[string]adminTry{}
+	adminTryMu     sync.Mutex
+	adminTries     = map[string]adminTry{}
+	adminTriesSeen = time.Now()
 )
 
 // verifyAdminCreds 校验后台管理员账号密码（仅校验，不建立会话）
@@ -62,6 +64,24 @@ func adminTryBlocked(ip string) bool {
 func adminTryFail(ip string) {
 	adminTryMu.Lock()
 	defer adminTryMu.Unlock()
+	// 定期回收过期条目并限制表大小，避免攻击者用大量伪造 IP/用户名撑爆内存。
+	if time.Since(adminTriesSeen) > time.Hour || len(adminTries) > 65536 {
+		adminTriesSeen = time.Now()
+		now := time.Now()
+		for k, v := range adminTries {
+			if now.After(v.Until) {
+				delete(adminTries, k)
+			}
+		}
+		if len(adminTries) > 65536 {
+			for k := range adminTries {
+				delete(adminTries, k)
+				if len(adminTries) <= 32768 {
+					break
+				}
+			}
+		}
+	}
 	t := adminTries[ip]
 	t.Count++
 	t.Until = time.Now().Add(10 * time.Minute)
@@ -147,6 +167,7 @@ type CommentItem struct {
 type Card struct {
 	ID           int64         `json:"id"`
 	UserID       int64         `json:"user_id"`
+	OwnerID      int64         `json:"-"` // 真实作者 ID（匿名帖对外 UserID=0，仅服务端鉴权用）
 	Nickname     string        `json:"nickname"`
 	Avatar       string        `json:"avatar"`
 	Level        int           `json:"level"`
@@ -176,13 +197,33 @@ func latestNotice() (int64, string, string) {
 	return id, title, content
 }
 
+// cardColumns 卡片主查询的列清单（fetchCards / cardsByIDs 共用，避免两处漂移）。
+const cardColumns = `p.id,p.user_id,IFNULL(p.nickname,'匿名'),IFNULL(p.content,''),IFNULL(t.name,''),
+	p.like_count,p.comment_count,p.coin_count,IFNULL(p.is_admin,0),IFNULL(p.badges,''),p.created_at,
+	IFNULL(u.avatar,''),IFNULL(u.exp,0)`
+
+// scanCards 扫描卡片主查询结果，返回按查询顺序的 ID 及索引。
+func scanCards(rows *sql.Rows) ([]int64, map[int64]*Card) {
+	var order []int64
+	byID := map[int64]*Card{}
+	for rows.Next() {
+		c := Card{Images: []string{}, Videos: []string{}, Comments: []CommentItem{}}
+		var exp int
+		if err := rows.Scan(&c.ID, &c.UserID, &c.Nickname, &c.Content, &c.Topic,
+			&c.Likes, &c.CommentCount, &c.Coins, &c.IsAdmin, &c.BadgesRaw, &c.CreatedAt, &c.Avatar, &exp); err == nil {
+			c.OwnerID = c.UserID
+			c.Level = models.LevelForExp(exp).Num
+			order = append(order, c.ID)
+			byID[c.ID] = &c
+		}
+	}
+	return order, byID
+}
+
 // fetchCards 分页拉取可见帖子（before=0 表示从最新开始），可按话题过滤，
 // 附带媒体与最新4条评论。
 func fetchCards(before int64, limit int, topic string) []Card {
-	q := `
-		SELECT p.id,p.user_id,IFNULL(p.nickname,'匿名'),IFNULL(p.content,''),IFNULL(t.name,''),
-		       p.like_count,p.comment_count,p.coin_count,IFNULL(p.is_admin,0),IFNULL(p.badges,''),p.created_at,
-		       IFNULL(u.avatar,''),IFNULL(u.exp,0)
+	q := `SELECT ` + cardColumns + `
 		FROM posts p LEFT JOIN topics t ON t.id=p.topic_id
 		LEFT JOIN users u ON u.id=p.user_id
 		WHERE p.status=1 AND (? <= 0 OR p.id < ?)`
@@ -199,18 +240,51 @@ func fetchCards(before int64, limit int, topic string) []Card {
 		return nil
 	}
 	defer rows.Close()
-	var order []int64
-	byID := map[int64]*Card{}
-	for rows.Next() {
-		c := Card{Images: []string{}, Videos: []string{}, Comments: []CommentItem{}}
-		var exp int
-		if err := rows.Scan(&c.ID, &c.UserID, &c.Nickname, &c.Content, &c.Topic,
-			&c.Likes, &c.CommentCount, &c.Coins, &c.IsAdmin, &c.BadgesRaw, &c.CreatedAt, &c.Avatar, &exp); err == nil {
-			c.Level = models.LevelForExp(exp).Num
-			order = append(order, c.ID)
-			byID[c.ID] = &c
+	order, byID := scanCards(rows)
+	return hydrateCards(order, byID)
+}
+
+// cardsByIDs 按给定顺序批量构建可见帖子卡片；不存在或不可见的帖子被跳过。
+func cardsByIDs(ids []int64) []Card {
+	if len(ids) == 0 {
+		return []Card{}
+	}
+	ph, args := buildIN(ids)
+	rows, err := database.DB.Query(`SELECT `+cardColumns+`
+		FROM posts p LEFT JOIN topics t ON t.id=p.topic_id
+		LEFT JOIN users u ON u.id=p.user_id
+		WHERE p.status=1 AND p.id IN (`+ph+`)`, args...)
+	if err != nil {
+		util.Log("error", "查询帖子失败: %v", err)
+		return []Card{}
+	}
+	defer rows.Close()
+	_, byID := scanCards(rows)
+	order := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := byID[id]; ok {
+			order = append(order, id)
 		}
 	}
+	return hydrateCards(order, byID)
+}
+
+// filterVisibleCards 应用插件的 filter.post.visible（无插件时原样返回）。
+func filterVisibleCards(cards []Card) []Card {
+	if !plugin.HasApps() || len(cards) == 0 {
+		return cards
+	}
+	out := cards[:0]
+	for _, c := range cards {
+		if plugin.ApplyFilterBool("filter.post.visible", true, map[string]any{"post_id": c.ID}) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// hydrateCards 批量补齐媒体、最新4条评论与徽章，按 order 顺序返回。
+func hydrateCards(order []int64, byID map[int64]*Card) []Card {
 	if len(order) == 0 {
 		return []Card{}
 	}
@@ -234,35 +308,29 @@ func fetchCards(before int64, limit int, topic string) []Card {
 			}
 		}
 	}
-	// 批量查每帖最新4条评论（倒序取前4再反转）
-	crows, err := database.DB.Query(
-		"SELECT post_id,IFNULL(nickname,'匿名'),IFNULL(content,''),IFNULL(created_at,'') FROM comments WHERE status=1 AND IFNULL(parent_id,0)=0 AND post_id IN ("+ph+") ORDER BY post_id, id DESC", args...)
-	if err == nil {
-		defer crows.Close()
-		counts := map[int64]int{}
-		for crows.Next() {
-			var pid int64
-			var it CommentItem
-			if crows.Scan(&pid, &it.Nickname, &it.Content, &it.CreatedAt) == nil && counts[pid] < 4 {
-				counts[pid]++
-				if c := byID[pid]; c != nil {
-					c.Comments = append(c.Comments, it)
-				}
-			}
-		}
-	}
+	// 每帖只取最新 4 条顶层评论：批量 IN 查询会把每帖的全部评论都读出来，
+	// 一个热门帖子就会让整页瀑布流产生数万行读放大。
 	out := make([]Card, 0, len(order))
 	for _, id := range order {
 		c := byID[id]
+		c.Comments = latestComments(id, 4)
 		c.Badges = models.DisplayBadges(int64(c.IsAdmin), c.BadgesRaw)
-		// 评论按时间正序展示
-		for i, j := 0, len(c.Comments)-1; i < j; i, j = i+1, j-1 {
-			c.Comments[i], c.Comments[j] = c.Comments[j], c.Comments[i]
-		}
+		anonymizeCard(c)
 		applyCardFilter(c)
 		out = append(out, *c)
 	}
 	return out
+}
+
+// anonymizeCard 隐藏「匿名」帖子的真实账号、头像与等级。
+// 真实作者仍保存在 OwnerID 中，仅供服务端权限判断，不进入 JSON/模板。
+func anonymizeCard(c *Card) {
+	if c == nil || strings.TrimSpace(c.Nickname) != "匿名" {
+		return
+	}
+	c.UserID = 0
+	c.Avatar = ""
+	c.Level = 0
 }
 
 // buildIN 生成 "?,?,?" 占位符
@@ -336,7 +404,7 @@ func PostDetail(w http.ResponseWriter, r *http.Request) {
 		"commentTotal":  total,
 		"commentCursor": cursor,
 		"commentMore":   hasMore,
-		"canEdit":       (u != nil && u.ID == card.UserID) || (a != nil && a.HasPerm(models.PermPosts)),
+		"canEdit":       (u != nil && u.ID == card.OwnerID) || (a != nil && a.HasPerm(models.PermPosts)),
 		"rules":         models.GetSetting("community_rules"),
 		"ogTitle":       card.Nickname + " · " + string(desc),
 		"ogDesc":        string(desc),
@@ -363,7 +431,7 @@ func singleCard(id int64) *Card {
 		return nil
 	}
 	c := &Card{
-		ID: p.ID, UserID: p.UserID, Nickname: p.Nickname, Content: p.Content,
+		ID: p.ID, UserID: p.UserID, OwnerID: p.UserID, Nickname: p.Nickname, Content: p.Content,
 		Likes: p.LikeCount, CommentCount: p.CommentCount, IsAdmin: p.IsAdmin,
 		Coins:     models.QueryInt("SELECT IFNULL(coin_count,0) FROM posts WHERE id=?", id),
 		Badges:    models.DisplayBadges(int64(p.IsAdmin), p.BadgesRaw),
@@ -393,6 +461,7 @@ func singleCard(id int64) *Card {
 		rows.Close()
 	}
 	c.Comments = latestComments(id, 4)
+	anonymizeCard(c)
 	applyCardFilter(c)
 	return c
 }
@@ -419,6 +488,18 @@ func ComposePage(w http.ResponseWriter, r *http.Request) {
 // ComposeSubmit 发帖提交（multipart）：验证码校验 -> 内容校验 -> 媒体处理 ->
 // 封禁/预审 -> 入库。AJAX 请求返回 JSON，普通表单返回 303 重定向。
 func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
+	// 限流必须在 ParseMultipartForm 之前：否则匿名请求可以先用大文件
+	// 占满临时目录，再等着验证码校验失败。
+	poster := CurrentUser(r)
+	if poster != nil {
+		if !util.RateAllow("compose-user:"+int64ToStr(poster.ID), 12, 10*time.Minute) {
+			fail(w, http.StatusTooManyRequests, "发帖过于频繁，请稍后再试")
+			return
+		}
+	} else if !util.RateAllow("compose-ip:"+util.ClientIP(r), 5, 10*time.Minute) {
+		fail(w, http.StatusTooManyRequests, "发帖过于频繁，请稍后再试")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 330<<20)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		fail(w, 400, "上传内容过大或表单无效")
@@ -443,7 +524,7 @@ func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	if len([]rune(nickname)) > 20 {
 		nickname = string([]rune(nickname)[:20])
 	}
-	user := CurrentUser(r)
+	user := poster
 	if user == nil && models.GetSetting("require_login_post") == "1" {
 		fail(w, 401, "请先登录后发帖")
 		return
@@ -536,7 +617,7 @@ func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, err.Error())
 			return
 		}
-		p, _ = maybeTranscodeVideo(p)
+		p = maybeTranscodeVideo(p)
 		savedPaths = append(savedPaths, p)
 		media = append(media, struct {
 			typ  string
@@ -587,7 +668,10 @@ func ComposeSubmit(w http.ResponseWriter, r *http.Request) {
 			"INSERT INTO media_uploads(user_id,path,post_id,created_at) VALUES(?,?,?,?)",
 			userIDOf(user), m.path, pid, models.Now())
 	}
-	plugin.Emit("post_created", map[string]any{"post_id": pid, "nickname": nickname, "content": content})
+	plugin.Emit("post_created", map[string]any{
+		"post_id": pid, "nickname": nickname, "content": content,
+		"fingerprint": fp, "ip": util.ClientIP(r),
+	})
 	postnotify.NewPost(pid, userIDOf(user), nickname, content)
 	if isAJAX(r) {
 		okJSON(w, map[string]any{"redirect": "/", "id": pid})
@@ -830,6 +914,10 @@ func AvatarUpload(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, "请先登录后再上传头像")
 		return
 	}
+	if !util.RateAllow("avatar:"+int64ToStr(u.ID), 10, 10*time.Minute) {
+		fail(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 12<<20)
 	if err := r.ParseMultipartForm(4 << 20); err != nil {
 		fail(w, http.StatusBadRequest, "图片过大或表单无效")
@@ -841,6 +929,10 @@ func AvatarUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	if !util.AllowUploadBytes("up-user:"+int64ToStr(u.ID), fh.Size, util.MaxDailyUserUpload) {
+		fail(w, http.StatusTooManyRequests, "今日上传额度已用完，请明天再试")
+		return
+	}
 
 	path, err := util.SaveAvatar(fh)
 	if err != nil {
@@ -872,7 +964,7 @@ func Profile(w http.ResponseWriter, r *http.Request) {
 	}
 	self := CurrentUser(r)
 	a := CurrentAdmin(r)
-	where := "user_id=? AND status=1"
+	where := "user_id=? AND status=1 AND IFNULL(nickname,'')<>'匿名'"
 	if (self != nil && self.ID == uid) || a != nil {
 		where = "user_id=?"
 	}
@@ -906,8 +998,12 @@ func Profile(w http.ResponseWriter, r *http.Request) {
 		posts = append(posts, p)
 	}
 	isSelf := self != nil && self.ID == uid
+	// 模板（含插件模板覆盖）不需要密码哈希与邮箱，传入脱敏副本。
+	owner := *u
+	owner.Password = ""
+	owner.Email = ""
 	Render(w, r, "layout.html", "pg_profile", map[string]any{
-		"owner": u, "posts": posts,
+		"owner": &owner, "posts": posts,
 		"ownerLevel": models.LevelForExp(u.Exp),
 		"card":       models.GetCard(uid),
 		"self":       isSelf, "admin": a != nil,

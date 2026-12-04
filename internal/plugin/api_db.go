@@ -28,14 +28,6 @@ const pluginDBTimeout = 5 * time.Second
 
 const maxQueryRows = 1000
 
-type sqlQuerier interface {
-	Query(query string, args ...any) (*sql.Rows, error)
-}
-
-type sqlExecer interface {
-	Exec(query string, args ...any) (sql.Result, error)
-}
-
 func (rt *jsRuntime) installDB(clv *goja.Object) error {
 	db := rt.vm.NewObject()
 
@@ -94,6 +86,17 @@ var sqlStopWords = map[string]bool{
 
 var sqlTableIntros = map[string]bool{
 	"from": true, "join": true, "straight_join": true, "update": true, "into": true, "table": true,
+	"insert": true, "replace": true, "references": true,
+}
+
+// sqlInsertModifiers MySQL 在 INSERT/REPLACE/UPDATE 目标表前允许的修饰词。
+var sqlInsertModifiers = map[string]bool{
+	"low_priority": true, "delayed": true, "high_priority": true, "ignore": true,
+}
+
+// sqlConflictWords SQLite/MySQL 的冲突处理子句（UPDATE OR REPLACE 等）。
+var sqlConflictWords = map[string]bool{
+	"rollback": true, "abort": true, "replace": true, "fail": true, "ignore": true,
 }
 
 // tokenizeSQL 把 SQL 切分为安全校验所需的词法单元。
@@ -195,7 +198,8 @@ func isSQLIdentPart(c byte) bool {
 // sqlAllowed 插件 SQL 管控：
 //   - 声明 db.admin 权限的插件不受限（需管理员显式授权）
 //   - 拒绝注释、多语句、危险关键字与 CREATE INDEX/TRIGGER 等绕过路径
-//   - 所有被引用的表（含逗号连接、多表更新、子查询）必须落在本插件前缀
+//   - 所有被引用的表（含 INSERT/REPLACE 目标、括号表引用、逗号连接、
+//     多表更新与子查询）必须属于本插件，且不能落入其它插件的嵌套前缀
 func (rt *jsRuntime) sqlAllowed(sqlText string) bool {
 	if rt.app != nil && rt.app.Plugin.HasPermission("db.admin") {
 		return true
@@ -224,8 +228,8 @@ func (rt *jsRuntime) sqlAllowed(sqlText string) bool {
 	if stmtEnd == 0 {
 		return false
 	}
-	// 只允许常见的读写语句开头。
-	first := tokens[0]
+	stmts := tokens[:stmtEnd]
+	first := stmts[0]
 	if first.kind != 'i' {
 		return false
 	}
@@ -234,8 +238,6 @@ func (rt *jsRuntime) sqlAllowed(sqlText string) bool {
 	default:
 		return false
 	}
-	prefix := strings.ToLower(rt.plugin.TablePrefix())
-	stmts := tokens[:stmtEnd]
 	for _, t := range stmts {
 		if t.kind == 'i' && sqlDangerousWords[t.val] {
 			// 允许列名/别名恰为 function 等词？这些词作为标识符极少见，安全优先直接拒绝。
@@ -254,38 +256,190 @@ func (rt *jsRuntime) sqlAllowed(sqlText string) bool {
 			return false
 		}
 	}
-	// 扫描所有表引用：FROM/JOIN/UPDATE/INTO/TABLE 后的（逗号分隔）标识符。
+	// ALTER TABLE ... RENAME [TO|AS] new_table / RENAME new_table
+	// RENAME 的目标同样必须是本插件表，防止改名为内核表或其它插件表。
+	for i := 0; i < len(stmts); i++ {
+		if stmts[i].kind != 'i' || stmts[i].val != "rename" {
+			continue
+		}
+		j := i + 1
+		if j < len(stmts) && stmts[j].kind == 'i' && (stmts[j].val == "to" || stmts[j].val == "as") {
+			j++
+		} else if j < len(stmts) && stmts[j].kind == 'i' &&
+			(stmts[j].val == "column" || stmts[j].val == "index" || stmts[j].val == "constraint") {
+			continue // 列/索引/约束改名，不涉及表
+		}
+		if j >= len(stmts) || (stmts[j].kind != 'i' && stmts[j].kind != 'q') ||
+			!rt.tableAllowed(stmts[j].val) {
+			return false
+		}
+	}
+	// 扫描所有表引用。INSERT/REPLACE 的 INTO 在 MySQL 中可省略，
+	// 因此必须像 UPDATE 一样显式解析目标表，而不能只依赖 INTO 关键字。
 	for i := 0; i < len(stmts); i++ {
 		t := stmts[i]
 		if t.kind != 'i' || !sqlTableIntros[t.val] {
 			continue
 		}
+		// ON DUPLICATE KEY UPDATE col=... / ON CONFLICT DO UPDATE SET ... / FOR UPDATE
+		// 这里的 UPDATE 后面跟的是列名，不是表名。
+		if t.val == "update" && i > 0 && stmts[i-1].kind == 'i' &&
+			(stmts[i-1].val == "key" || stmts[i-1].val == "for" || stmts[i-1].val == "do") {
+			continue
+		}
 		j := i + 1
-		for j < len(stmts) {
-			cur := stmts[j]
-			if cur.kind != 'i' && cur.kind != 'q' {
-				break // "(" 子查询等：内部 FROM 会在后续扫描中命中
-			}
-			if cur.kind == 'i' && (sqlStopWords[cur.val] || sqlTableIntros[cur.val]) {
-				break
-			}
-			if !strings.HasPrefix(strings.ToLower(cur.val), prefix) {
-				return false
-			}
-			j++
-			// 跳过别名（FROM pl_x AS x / FROM pl_x x）
-			if j < len(stmts) && stmts[j].kind == 'i' && stmts[j].val == "as" {
+		// CREATE/DROP TABLE IF [NOT] EXISTS 的目标表前有可选子句。
+		if t.val == "table" && j < len(stmts) && stmts[j].kind == 'i' && stmts[j].val == "if" {
+			if j+2 < len(stmts) && stmts[j+1].kind == 'i' && stmts[j+1].val == "not" &&
+				stmts[j+2].kind == 'i' && stmts[j+2].val == "exists" {
+				j += 3
+			} else if j+1 < len(stmts) && stmts[j+1].kind == 'i' && stmts[j+1].val == "exists" {
 				j += 2
-			} else if j < len(stmts) && stmts[j].kind == 'i' &&
-				!sqlStopWords[stmts[j].val] && !sqlTableIntros[stmts[j].val] {
-				j++
 			}
-			if j < len(stmts) && stmts[j].kind == 'p' && stmts[j].val == "," {
+		}
+		for j < len(stmts) && stmts[j].kind == 'i' {
+			v := stmts[j].val
+			// UPDATE OR REPLACE / INSERT OR IGNORE 等冲突子句
+			if v == "or" && j+1 < len(stmts) && stmts[j+1].kind == 'i' && sqlConflictWords[stmts[j+1].val] {
+				j += 2
+				continue
+			}
+			if sqlInsertModifiers[v] {
+				j++
+				continue
+			}
+			if t.val == "insert" && v == "into" {
 				j++
 				continue
 			}
 			break
 		}
+		// SELECT ... INTO @var / OUTFILE：INTO 后不是表引用时跳过。
+		if t.val == "into" && (j >= len(stmts) ||
+			(stmts[j].kind != 'i' && stmts[j].kind != 'q' && stmts[j].val != "(")) {
+			continue
+		}
+		if !rt.validateTableList(stmts, j) {
+			return false
+		}
+	}
+	// MySQL 多表 DELETE 的 USING 子句（DELETE FROM t1 USING t1 JOIN users ...）。
+	// JOIN ... USING (col) 后跟括号，不是表引用，跳过即可。
+	if first.val == "delete" {
+		for i := 0; i < len(stmts); i++ {
+			if stmts[i].kind != 'i' || stmts[i].val != "using" {
+				continue
+			}
+			j := i + 1
+			if j >= len(stmts) || (stmts[j].kind == 'p' && stmts[j].val == "(") {
+				continue
+			}
+			if !rt.validateTableList(stmts, j) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// tableAllowed 判断表名是否属于当前插件，并排除其它插件的更长嵌套前缀。
+// 例：插件 a（pl_a_）不能读写插件 a-b（pl_a_b_）的 pl_a_b_x；
+// slug "demo-x" 与 "demo_x" 会折叠成同一前缀，此时两边都拒绝（fail closed），
+// 避免两个插件共享数据表。
+func (rt *jsRuntime) tableAllowed(name string) bool {
+	own := strings.ToLower(rt.plugin.TablePrefix())
+	t := strings.ToLower(strings.TrimSpace(name))
+	if own == "" || len(t) <= len(own) || !strings.HasPrefix(t, own) {
+		return false
+	}
+	same := 0
+	for _, p := range cachedPlugins() {
+		pref := strings.ToLower(p.TablePrefix())
+		if pref == own {
+			same++
+			continue
+		}
+		if len(pref) > len(own) && strings.HasPrefix(t, pref) {
+			return false
+		}
+	}
+	return same <= 1
+}
+
+// matchParen 返回与 start 处 '(' 匹配的 ')' 下标（含嵌套）。
+func matchParen(tokens []sqlToken, start int) int {
+	depth := 0
+	for i := start; i < len(tokens); i++ {
+		if tokens[i].kind != 'p' {
+			continue
+		}
+		switch tokens[i].val {
+		case "(":
+			depth++
+		case ")":
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// validateTableList 校验一个（逗号分隔的）表引用列表，返回是否合法。
+// 派生表（FROM (SELECT ...)）允许通过，其内部表引用由外层全量扫描覆盖；
+// 直接的括号表引用（FROM (users)）无法可靠判定别名/列引用，直接拒绝。
+func (rt *jsRuntime) validateTableList(tokens []sqlToken, j int) bool {
+	for j < len(tokens) {
+		if tokens[j].kind == 'p' && tokens[j].val == "(" {
+			k := j + 1
+			for k < len(tokens) && tokens[k].kind == 'p' && tokens[k].val == "(" {
+				k++
+			}
+			if k >= len(tokens) || tokens[k].kind != 'i' ||
+				(tokens[k].val != "select" && tokens[k].val != "with" && tokens[k].val != "values") {
+				return false
+			}
+			end := matchParen(tokens, j)
+			if end < 0 {
+				return false
+			}
+			j = end + 1
+		} else if tokens[j].kind == 'i' || tokens[j].kind == 'q' {
+			if !rt.tableAllowed(tokens[j].val) {
+				return false
+			}
+			j++
+		} else {
+			return false
+		}
+		// 跳过别名（AS x / x）
+		if j < len(tokens) && tokens[j].kind == 'i' && tokens[j].val == "as" {
+			j += 2
+		} else if j < len(tokens) && tokens[j].kind == 'i' &&
+			!sqlStopWords[tokens[j].val] && !sqlTableIntros[tokens[j].val] &&
+			tokens[j].val != "use" && tokens[j].val != "force" &&
+			tokens[j].val != "ignore" && tokens[j].val != "partition" {
+			j++
+		}
+		// 跳过 USE/FORCE/IGNORE INDEX (...)
+		if j < len(tokens) && tokens[j].kind == 'i' &&
+			(tokens[j].val == "use" || tokens[j].val == "force" || tokens[j].val == "ignore") &&
+			j+1 < len(tokens) && tokens[j+1].kind == 'i' && tokens[j+1].val == "index" {
+			j += 2
+			if j < len(tokens) && tokens[j].kind == 'p' && tokens[j].val == "(" {
+				end := matchParen(tokens, j)
+				if end < 0 {
+					return false
+				}
+				j = end + 1
+			}
+		}
+		if j < len(tokens) && tokens[j].kind == 'p' && tokens[j].val == "," {
+			j++
+			continue
+		}
+		return true
 	}
 	return true
 }
@@ -539,36 +693,9 @@ func buildIndexes(table string, opts map[string]any) []string {
 
 // ---------- 通用查询辅助 ----------
 
-func queryMaps(q sqlQuerier, sqlText string, args []any) ([]map[string]any, error) {
-	rows, err := q.Query(sqlText, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]map[string]any, 0, 16)
-	for rows.Next() {
-		if len(out) >= maxQueryRows {
-			return nil, fmt.Errorf("查询结果超过 %d 行上限，请加 LIMIT", maxQueryRows)
-		}
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
-		}
-		m := make(map[string]any, len(cols))
-		for i, c := range cols {
-			m[c] = normalizeSQLValue(vals[i])
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+// queryMaps 无 context 的历史调用：等价于 queryMapsCtx(context.Background(), ...)。
+func queryMaps(q ctxQuerier, sqlText string, args []any) ([]map[string]any, error) {
+	return queryMapsCtx(context.Background(), q, sqlText, args)
 }
 
 type ctxQuerier interface {
@@ -613,16 +740,6 @@ func queryMapsCtx(ctx context.Context, q ctxQuerier, sqlText string, args []any)
 
 func execResultCtx(ctx context.Context, e ctxExecer, sqlText string, args []any) (map[string]any, error) {
 	res, err := e.ExecContext(ctx, sqlText, args...)
-	if err != nil {
-		return nil, err
-	}
-	lastID, _ := res.LastInsertId()
-	affected, _ := res.RowsAffected()
-	return map[string]any{"lastId": lastID, "rowsAffected": affected}, nil
-}
-
-func execResult(e sqlExecer, sqlText string, args []any) (map[string]any, error) {
-	res, err := e.Exec(sqlText, args...)
 	if err != nil {
 		return nil, err
 	}

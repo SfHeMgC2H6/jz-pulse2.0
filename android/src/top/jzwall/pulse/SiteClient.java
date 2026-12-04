@@ -61,6 +61,11 @@ final class SiteClient {
         return user != null && !user.isEmpty();
     }
 
+    static boolean hasAdminSession(Context context) {
+        String admin = cookieValue("clv_admin");
+        return admin != null && !admin.isEmpty();
+    }
+
     static String cacheKey(Context context, String url) {
         String user = cookieValue("clv_user");
         if (user == null || user.isEmpty()) user = "anon";

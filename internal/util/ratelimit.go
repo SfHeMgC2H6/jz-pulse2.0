@@ -98,6 +98,8 @@ const (
 	// MaxDailyIPUpload 匿名访客每 IP 每 24 小时可上传的字节数。
 	// 校园网/公司 NAT 下大量用户共享同一出口 IP，额度需要比单账号宽松。
 	MaxDailyIPUpload int64 = 4 << 30 // 4 GiB
+	// MaxRestoreUploadBytes 站点备份在线恢复包的上传大小上限。
+	MaxRestoreUploadBytes int64 = 1 << 30 // 1 GiB
 	// maxUploadQuotaEntries 配额表内存上限。
 	maxUploadQuotaEntries = 32768
 )

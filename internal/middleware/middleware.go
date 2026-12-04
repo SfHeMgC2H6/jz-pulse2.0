@@ -38,6 +38,16 @@ func Use(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("X-Permitted-Cross-Domain-Policies", "none")
+		w.Header().Set("Permissions-Policy", "geolocation=(), microphone=(), camera=(), payment=(), usb=()")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		// 不设 default-src/script-src，避免破坏模板内联脚本与插件 HTML；
+		// 仅限制对象嵌入、base 标签、表单目标与框架祖先。
+		w.Header().Set("Content-Security-Policy",
+			"frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'")
+		if util.IsHTTPS(r) {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
 
 		// 安装门禁：未安装只放行安装向导与页面所需静态资源
 		// （theme.css 必须放行，否则主题变量缺失会导致按钮等样式失效）
@@ -62,6 +72,9 @@ func Use(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// 含个人会话/CSRF/插件数据的动态响应默认禁止任何缓存；
+		// RSS/海报/主题等公开端点会在各自的 handler 中显式覆盖。
+		w.Header().Set("Cache-Control", "no-store, private")
 
 		// 应用型插件中间件（http.before）：在 CSRF 校验之前执行，可短路响应
 		if plugin.HasApps() && !strings.HasPrefix(r.URL.Path, "/static/") && !strings.HasPrefix(r.URL.Path, "/uploads/") {
@@ -131,8 +144,17 @@ func Use(next http.Handler) http.Handler {
 					// 设定硬上限，避免在校验前无限制写临时文件。
 					ct := strings.ToLower(r.Header.Get("Content-Type"))
 					if strings.HasPrefix(ct, "multipart/form-data") {
+						// 在读取/落盘整个 multipart 之前先做体积与身份门禁：
+						// 未认证请求不能通过超大 body 把临时目录写满。
+						if !multipartPreParseAllowed(r) {
+							http.Error(w, "请求体过大或需要页面脚本，请刷新页面后重试", http.StatusRequestEntityTooLarge)
+							return
+						}
 						r.Body = http.MaxBytesReader(w, r.Body, multipartCSRFLimit(r.URL.Path))
 						if err := r.ParseMultipartForm(8 << 20); err != nil {
+							if r.MultipartForm != nil {
+								_ = r.MultipartForm.RemoveAll()
+							}
 							http.Error(w, "CSRF 校验失败或上传内容过大，请刷新页面重试", http.StatusForbidden)
 							return
 						}
@@ -147,13 +169,13 @@ func Use(next http.Handler) http.Handler {
 					return
 				}
 			}
-			// 封禁检查（所有内容写入入口）
+			// 封禁检查（所有内容写入/互动入口）
 			p := r.URL.Path
 			bannedPath := p == "/compose" || p == "/chat/send" || p == "/food/new" ||
 				p == "/profile/avatar" || p == "/api/v1/posts" || p == "/api/v1/upload" ||
 				p == "/api/v1/comments" || p == "/api/v1/reports" ||
-				(strings.HasPrefix(p, "/api/food/") && strings.HasSuffix(p, "/rate"))
-			if bannedPath && isBanned(util.ClientIP(r)) {
+				isContentWritePath(p)
+			if bannedPath && (isBanned(util.ClientIP(r)) || IsFingerprintBanned(util.FingerprintOf(r))) {
 				http.Error(w, "您的网络环境已被封禁，无法发布内容", http.StatusForbidden)
 				return
 			}
@@ -166,6 +188,10 @@ func Use(next http.Handler) http.Handler {
 			w = sw
 		}
 		next.ServeHTTP(w, r)
+		// 解析过 multipart 的请求在响应结束后立即清理内存/临时文件。
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
 		if sw != nil {
 			plugin.RunMiddlewareAfter(map[string]any{
 				"method":      r.Method,
@@ -234,6 +260,38 @@ func (s *statusWriter) Flush() {
 // （WebSocket/Flush/Hijack 等能力透传）。
 func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
+// multipartPreParseAllowed 判断无 X-CSRF-Token 的 multipart 请求是否允许
+// 在 CSRF 校验前完整解析。大文件上传（compose/后台表单）由页面脚本发送
+// 请求头，或必须已登录管理员；其余请求只允许很小的表单。
+func multipartPreParseAllowed(r *http.Request) bool {
+	size := r.ContentLength
+	small := size >= 0 && size <= 2<<20
+	if strings.HasPrefix(r.URL.Path, "/admin/") {
+		return validAdminSession(r) || small
+	}
+	switch r.URL.Path {
+	case "/food/new", "/chat/send", "/profile/avatar", "/api/card/cover":
+		return size >= 0 && size <= 16<<20
+	default:
+		// /compose 等大上传必须带 X-CSRF-Token（捆绑前端已这样做）
+		return small
+	}
+}
+
+// validAdminSession 仅供 middleware 判断请求是否携带有效管理员会话。
+func validAdminSession(r *http.Request) bool {
+	c, err := r.Cookie("clv_admin")
+	if err != nil {
+		return false
+	}
+	aid, ver, ok := util.VerifySessionRoleVersion(c.Value, util.SessionRoleAdmin)
+	if !ok || aid <= 0 {
+		return false
+	}
+	a := models.GetAdminByID(aid)
+	return a != nil && a.SessionVersion == ver
+}
+
 // multipartCSRFLimit 为无请求头的 multipart 表单设置按路由的硬上限，
 // 与各处理器自身的上传限制保持一致，避免解析阶段被超大请求耗尽磁盘。
 func multipartCSRFLimit(path string) int64 {
@@ -245,7 +303,7 @@ func multipartCSRFLimit(path string) int64 {
 	case path == "/admin/migrate/start":
 		return 210 << 20
 	case path == "/admin/backup/restore":
-		return 1 << 30
+		return util.MaxRestoreUploadBytes
 	case path == "/admin/plugins/config", path == "/admin/background/upload":
 		return 32 << 20
 	case path == "/food/new", path == "/chat/send":
@@ -275,6 +333,31 @@ func firstValues(v url.Values) map[string]string {
 		}
 	}
 	return out
+}
+
+// isContentWritePath 除发帖/评论外，私信、点赞、投币、评分等互动入口
+// 同样禁止被封禁的 IP/指纹继续使用，避免封禁只挡住公开发布。
+func isContentWritePath(p string) bool {
+	if strings.HasPrefix(p, "/messages/") {
+		return true
+	}
+	switch p {
+	case "/shop/buy", "/poll/vote", "/api/card", "/profile/school":
+		return true
+	}
+	if strings.HasPrefix(p, "/api/v1/posts/") {
+		return strings.HasSuffix(p, "/like") || strings.HasSuffix(p, "/favorite") || strings.HasSuffix(p, "/tip")
+	}
+	if strings.HasPrefix(p, "/api/v1/users/") && strings.HasSuffix(p, "/follow") {
+		return true
+	}
+	if strings.HasPrefix(p, "/api/food/") && strings.HasSuffix(p, "/rate") {
+		return true
+	}
+	if strings.HasPrefix(p, "/food/") && strings.HasSuffix(p, "/review") {
+		return true
+	}
+	return false
 }
 
 // isBanned 检查 IP 是否在封禁名单

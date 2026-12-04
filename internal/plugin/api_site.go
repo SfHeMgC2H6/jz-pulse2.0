@@ -82,8 +82,23 @@ func (rt *jsRuntime) needDB() error {
 var sensitiveSettingKeys = map[string]bool{
 	"smtp_host": true, "smtp_port": true, "smtp_user": true, "smtp_pass": true, "smtp_from": true,
 	"ai_base": true, "ai_key": true, "ai_model": true,
-	"update_url": true, "cloud_api": true, "enabled_plugins": true, "admin_nicknames": true,
+	"update_url": true, "update_pubkey": true, "cloud_api": true, "cdn_base": true,
+	"site_url": true, "enabled_plugins": true, "admin_nicknames": true,
+	"theme": true, "theme_bg": true,
 }
+
+// protectedSettingKeys 只允许 db.admin（等价于超级管理员显式授权）写入。
+// settings.write 插件不得改写更新源、站点地址、主题或插件启用列表：
+// 这些键可以间接导致会话密钥泄露、更新通道劫持或任意文件删除。
+var protectedSettingKeys = map[string]bool{
+	"smtp_host": true, "smtp_pass": true, "smtp_user": true, "smtp_port": true, "smtp_from": true,
+	"ai_base": true, "ai_key": true, "ai_model": true,
+	"update_url": true, "update_pubkey": true, "cloud_api": true, "cdn_base": true,
+	"site_url": true, "enabled_plugins": true, "admin_nicknames": true,
+	"theme": true, "theme_bg": true,
+}
+
+func canonSettingKey(k string) string { return strings.ToLower(strings.TrimSpace(k)) }
 
 func (rt *jsRuntime) canReadSensitiveSettings() bool {
 	if rt.app == nil || rt.app.Plugin == nil {
@@ -103,7 +118,9 @@ func (rt *jsRuntime) settingGet(call goja.FunctionCall) (any, error) {
 		return nil, errors.New("clv.setting.get(key) 需要一个参数")
 	}
 	key := strOf(args[0])
-	if sensitiveSettingKeys[key] && !rt.canReadSensitiveSettings() {
+	// MySQL 的 settings.k 默认大小写不敏感，必须按规范化后的键做白名单判断，
+	// 否则 "SMTP_PASS" 之类的大小写变体会绕过敏感键检查。
+	if sensitiveSettingKeys[canonSettingKey(key)] && !rt.canReadSensitiveSettings() {
 		return nil, errors.New("该设置项包含站点密钥，插件需声明 settings.write 权限才能读取")
 	}
 	return models.GetSetting(key), nil
@@ -117,7 +134,14 @@ func (rt *jsRuntime) settingSet(call goja.FunctionCall) (any, error) {
 	if len(args) < 2 {
 		return nil, errors.New("clv.setting.set(key, value) 需要两个参数")
 	}
-	return nil, models.SetSetting(strOf(args[0]), strOf(args[1]))
+	key := strOf(args[0])
+	// settings.write 只能改普通站点设置；更新源/密钥/主题/插件启用列表等
+	// 供应链与安全相关键必须显式声明 db.admin。
+	if protectedSettingKeys[canonSettingKey(key)] &&
+		(rt.app == nil || rt.app.Plugin == nil || !rt.app.Plugin.HasPermission("db.admin")) {
+		return nil, errors.New("该设置项涉及站点安全配置，插件需声明 db.admin 权限才能修改")
+	}
+	return nil, models.SetSetting(key, strOf(args[1]))
 }
 
 func (rt *jsRuntime) settingAll(call goja.FunctionCall) (any, error) {
@@ -134,7 +158,7 @@ func (rt *jsRuntime) settingAll(call goja.FunctionCall) (any, error) {
 	out := make(map[string]string, len(rows))
 	for _, r := range rows {
 		key := strOf(r["k"])
-		if sensitiveSettingKeys[key] && !rt.canReadSensitiveSettings() {
+		if sensitiveSettingKeys[canonSettingKey(key)] && !rt.canReadSensitiveSettings() {
 			continue
 		}
 		out[key] = strOf(r["v"])
@@ -229,7 +253,10 @@ func (rt *jsRuntime) postCreate(call goja.FunctionCall) (any, error) {
 	}
 	id, _ := res.LastInsertId()
 	// Emit 同时覆盖声明式 Webhook 与应用型 clv.on 订阅者
-	Emit("post_created", map[string]any{"post_id": id, "nickname": nickname, "content": content})
+	Emit("post_created", map[string]any{
+		"post_id": id, "nickname": nickname, "content": content,
+		"fingerprint": "", "ip": "",
+	})
 	models.AddEvent("post", 0, 0, id, 0)
 	postnotify.NewPost(id, 0, nickname, content)
 	return map[string]any{"id": id}, nil

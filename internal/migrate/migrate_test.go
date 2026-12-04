@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,17 @@ import (
 	"clearlove/internal/database"
 	"clearlove/internal/models"
 )
+
+// tinyImage 返回一张 1×1 PNG；迁移现在会校验媒体文件头，测试不能再用任意字节。
+func tinyImage(t *testing.T) []byte {
+	t.Helper()
+	b, err := base64.StdEncoding.DecodeString(
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
 
 // buildOldDB 构造一个旧版（PHP 1.x）结构与数据的 SQLite 数据库
 func buildOldDB(t *testing.T, path string) {
@@ -115,7 +127,7 @@ func TestRunMigration(t *testing.T) {
 	if err := os.MkdirAll(oldUploads, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(oldUploads, "a.webp"), []byte("fake-image-bytes"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(oldUploads, "a.webp"), tinyImage(t), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	oldDB := filepath.Join(oldDir, "data.db")
@@ -215,8 +227,10 @@ func TestRunMigration(t *testing.T) {
 	if got := models.QueryStr("SELECT password FROM admins WHERE username='boss'"); got != "$2y$10$abcdefghijklmnopqrstuv" {
 		t.Errorf("管理员密码未保留: %q", got)
 	}
-	if got := models.QueryStr("SELECT role FROM admins WHERE username='boss'"); got != "super" {
-		t.Errorf("超管角色 = %q", got)
+	// 安全策略：从上传的旧库导入的管理员一律降级为 custom/空权限，
+	// 防止构造数据库直接创建超级管理员。
+	if got := models.QueryStr("SELECT role FROM admins WHERE username='boss'"); got != "custom" {
+		t.Errorf("导入管理员角色 = %q, 期望 custom", got)
 	}
 	if got := models.QueryStr("SELECT role FROM admins WHERE username='mod'"); got != "custom" {
 		t.Errorf("普通管理员角色 = %q, 期望 custom", got)
@@ -347,7 +361,7 @@ INSERT INTO «reports» VALUES (1,1,'广告','发小广告','3.3.3.3',0,'2026-01
 	if err := os.MkdirAll(oldUploads, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(oldUploads, "a.webp"), []byte("img"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(oldUploads, "a.webp"), tinyImage(t), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	dumpPath := filepath.Join(oldDir, "clearlove.sql")

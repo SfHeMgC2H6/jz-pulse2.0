@@ -53,7 +53,7 @@ func (j *migrateJob) snapshot() map[string]any {
 
 // AdminMigrate 旧版数据迁移页
 func AdminMigrate(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermSetting); a == nil {
+	if a := requireSuper(w, r, models.PermSetting); a == nil {
 		return
 	}
 	Render(w, r, "admin_layout.html", "pg_admin_migrate", map[string]any{
@@ -64,7 +64,7 @@ func AdminMigrate(w http.ResponseWriter, r *http.Request) {
 
 // AdminMigrateStart 接收旧版数据库文件并异步执行迁移
 func AdminMigrateStart(w http.ResponseWriter, r *http.Request) {
-	admin := requireAdmin(w, r, models.PermSetting)
+	admin := requireSuper(w, r, models.PermSetting)
 	if admin == nil {
 		return
 	}
@@ -114,6 +114,20 @@ func AdminMigrateStart(w http.ResponseWriter, r *http.Request) {
 	out.Close()
 
 	uploadsDir := strings.TrimSpace(r.FormValue("uploads_dir"))
+	if uploadsDir != "" {
+		abs, err := filepath.Abs(uploadsDir)
+		if err != nil {
+			_ = os.Remove(dst)
+			fail(w, 400, "旧版上传目录路径无效")
+			return
+		}
+		if st, err := os.Stat(abs); err != nil || !st.IsDir() {
+			_ = os.Remove(dst)
+			fail(w, 400, "旧版上传目录不存在或不是目录")
+			return
+		}
+		uploadsDir = abs
+	}
 	dryRun := r.FormValue("dry") == "1"
 	if !startMigrateJob(dst, uploadsDir, dryRun) {
 		_ = os.Remove(dst)
@@ -121,12 +135,13 @@ func AdminMigrateStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	util.Log("info", "管理员 %s 启动旧版数据迁移（试运行=%v）：%s", admin.Username, dryRun, hdr.Filename)
+	auditLog(r, "migrate_start", hdr.Filename, fmt.Sprintf("dry=%v uploads=%s", dryRun, uploadsDir))
 	okJSON(w, map[string]any{"msg": "迁移任务已启动"})
 }
 
 // AdminMigrateStatus 查询迁移进度（前端轮询）
 func AdminMigrateStatus(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermSetting); a == nil {
+	if a := requireSuper(w, r, models.PermSetting); a == nil {
 		return
 	}
 	okJSON(w, migJob.snapshot())

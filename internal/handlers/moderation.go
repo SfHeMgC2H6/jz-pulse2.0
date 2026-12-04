@@ -24,7 +24,7 @@ func AdminComments(w http.ResponseWriter, r *http.Request) {
 	            FROM comments c`
 	var args []any
 	if q != "" {
-		sqlText += " WHERE c.content LIKE ? OR c.nickname LIKE ?"
+		sqlText += " WHERE c.content LIKE ? ESCAPE '!' OR c.nickname LIKE ? ESCAPE '!'"
 		like := "%" + escapeLike(q) + "%"
 		args = append(args, like, like)
 	}

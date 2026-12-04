@@ -120,7 +120,7 @@ func RunSource(src Source, oldUploads string, dryRun bool) (*Stats, error) {
 	// 评论数以实际记录为准重算
 	if !dry {
 		_, _ = database.DB.Exec(`UPDATE posts SET comment_count =
-			(SELECT COUNT(1) FROM comments WHERE comments.post_id = posts.id)`)
+			(SELECT COUNT(1) FROM comments WHERE comments.post_id = posts.id AND comments.status=1)`)
 	}
 	return st, nil
 }
@@ -311,11 +311,41 @@ func sameFileContent(a, b string) bool {
 
 func copyMedia(oldUploads, name string, st *Stats) string {
 	src := filepath.Join(oldUploads, name)
-	if fi, err := os.Stat(src); err != nil || fi.IsDir() {
+	fi, err := os.Stat(src)
+	if err != nil || fi.IsDir() || fi.Size() <= 0 || fi.Size() > 100<<20 {
 		st.Missing++
 		return ""
 	}
 	base := filepath.Base(name)
+	// 只复制扩展名与文件头都匹配的图片/视频。旧库中的媒体文件名完全由
+	// 上传的数据库控制；不做校验就会把 config.json、数据库等复制进公开目录。
+	ext := strings.ToLower(filepath.Ext(base))
+	isImage, isVideo := util.IsImageExt(ext), util.IsVideoExt(ext)
+	if !isImage && !isVideo {
+		st.Missing++
+		return ""
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		st.Missing++
+		return ""
+	}
+	if isImage {
+		ok := util.ValidImageReader(f)
+		f.Close()
+		if !ok {
+			st.Missing++
+			return ""
+		}
+	} else {
+		head := make([]byte, 12)
+		n, _ := io.ReadFull(f, head)
+		f.Close()
+		if n < 12 || !util.VideoHeaderValid(head[:n], ext) {
+			st.Missing++
+			return ""
+		}
+	}
 	dstName := base
 	if dry {
 		return dstName
@@ -419,6 +449,11 @@ func migrateNotices(src Source, st *Stats) error {
 		if len(title) > 20 {
 			title = title[:20]
 		}
+		// 重复执行迁移时不要重复插入同一条公告。
+		if exists("SELECT COUNT(1) FROM notices WHERE content=?", body) {
+			st.Skipped++
+			continue
+		}
 		if _, err := exec("INSERT INTO notices(title,content,created_at) VALUES(?,?,?)",
 			string(title), body, parseTime(field(row, "created_at"))); err != nil {
 			return fmt.Errorf("写入公告失败: %w", err)
@@ -490,13 +525,13 @@ func migrateAdmins(src Source, st *Stats) error {
 			st.Skipped++
 			continue
 		}
-		// 旧版权限模型与新版权限组不同：非超管先以空权限导入，由管理员在后台重新分配
-		newRole, perms := "custom", "[]"
+		// 任何从上传文件导入的管理员都只给 custom/空权限，绝不导入 super。
+		// 旧文件的 role 字段不可信，否则上传一个构造的数据库即可创建超级管理员。
 		if field(row, "role") == "super" {
-			newRole = "super"
+			util.Log("warn", "迁移：忽略旧管理员 %s 的 super 角色，按自定义管理员导入", username)
 		}
 		if _, err := exec("INSERT INTO admins(username,password,role,perms,created_at) VALUES(?,?,?,?,?)",
-			username, password, newRole, perms, models.Now()); err != nil {
+			username, password, "custom", "[]", models.Now()); err != nil {
 			return fmt.Errorf("写入管理员 %s 失败: %w", username, err)
 		}
 		st.Admins++

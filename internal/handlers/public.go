@@ -12,6 +12,7 @@ import (
 
 	"clearlove/internal/database"
 	"clearlove/internal/models"
+	"clearlove/internal/plugin"
 	"clearlove/internal/util"
 )
 
@@ -122,6 +123,10 @@ func RSSFeed(w http.ResponseWriter, r *http.Request) {
 		if rows.Scan(&id, &nickname, &content, &createdAt) != nil {
 			continue
 		}
+		if plugin.HasApps() &&
+			!plugin.ApplyFilterBool("filter.post.visible", true, map[string]any{"post_id": id}) {
+			continue
+		}
 		link := fmt.Sprintf("%s/post/%d", siteURL, id)
 		b.WriteString("<item><title>" + xmlEscape(nickname+" 的帖子") + "</title>")
 		b.WriteString("<link>" + xmlEscape(link) + "</link>")
@@ -141,6 +146,10 @@ func RSSFeed(w http.ResponseWriter, r *http.Request) {
 
 // PostPoster 生成帖子分享海报（SVG，无需外部依赖）。
 func PostPoster(w http.ResponseWriter, r *http.Request) {
+	if !util.RateAllow("poster:"+util.ClientIP(r), 120, time.Minute) {
+		http.Error(w, "请求过于频繁", http.StatusTooManyRequests)
+		return
+	}
 	id := pathInt64(r, "id")
 	if !isVisible(id) {
 		http.NotFound(w, r)
@@ -223,9 +232,15 @@ func ServiceWorker(w http.ResponseWriter, r *http.Request) {
 }
 
 const serviceWorkerJS = `
-const CACHE = 'clv-shell-v2';
-const SHELL = ['/', '/static/app.css', '/static/app.js', '/static/theme-default.css',
+const CACHE = 'clv-shell-v3';
+// 绝不预缓存 "/"：首页按会话/CSRF/用户状态动态渲染，预缓存会把
+// 某个用户的页面（含 CSRF 令牌）离线提供给之后的使用者。
+const SHELL = ['/static/app.css', '/static/app.js', '/static/theme-default.css',
   '/static/favicon-32x32.png', '/static/favicon-192x192.png'];
+const OFFLINE_HTML = '<!doctype html><html><head><meta charset="utf-8">' +
+  '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+  '<title>离线</title></head><body style="font-family:sans-serif;padding:40px;text-align:center">' +
+  '<h2>当前处于离线状态</h2><p>网络恢复后刷新页面即可继续浏览。</p></body></html>';
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => Promise.allSettled(SHELL.map((u) => c.add(u)))));
   self.skipWaiting();
@@ -240,13 +255,16 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(req.url);
   if (url.origin !== location.origin) return;
   if (req.mode === 'navigate') {
-    e.respondWith(fetch(req).catch(() => caches.match('/')));
+    e.respondWith(fetch(req).catch(() => new Response(OFFLINE_HTML,
+      { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } })));
     return;
   }
   if (url.pathname.startsWith('/static/') || url.pathname.startsWith('/uploads/')) {
     e.respondWith(caches.match(req).then((hit) => hit || fetch(req).then((res) => {
-      const copy = res.clone();
-      caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+      if (res.ok) {
+        const copy = res.clone();
+        caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+      }
       return res;
     })));
   }
@@ -270,14 +288,11 @@ self.addEventListener('notificationclick', (e) => {
 
 // ---------- 邮件退订 ----------
 
-// UnsubscribePage 邮件退订：支持签名令牌，也支持已登录用户直接关闭邮件提醒。
+// UnsubscribePage 邮件退订：只接受邮件中的签名令牌。
+// 不再允许“已登录直接退订”，否则任意第三方页面都能用 GET 请求
+// 静默关闭当前用户的邮件提醒（CSRF）。
 func UnsubscribePage(w http.ResponseWriter, r *http.Request) {
 	uid, ok := util.ParseUnsubscribeToken(r.URL.Query().Get("token"))
-	if !ok {
-		if u := CurrentUser(r); u != nil {
-			uid, ok = u.ID, true
-		}
-	}
 	if ok && uid > 0 {
 		p := models.GetPrefs(uid)
 		p.EmailNewPost, p.EmailComment = 0, 0

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"clearlove/internal/models"
 	"clearlove/internal/util"
@@ -64,6 +65,10 @@ func APICardCover(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, "请先登录后再上传封面")
 		return
 	}
+	if !util.RateAllow("cardcover:"+int64ToStr(u.ID), 10, 10*time.Minute) {
+		fail(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 12<<20)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		fail(w, http.StatusBadRequest, "图片过大或表单无效")
@@ -75,6 +80,10 @@ func APICardCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	if !util.AllowUploadBytes("up-user:"+int64ToStr(u.ID), fh.Size, util.MaxDailyUserUpload) {
+		fail(w, http.StatusTooManyRequests, "今日上传额度已用完，请明天再试")
+		return
+	}
 	path, err := util.SaveCardCover(fh)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())

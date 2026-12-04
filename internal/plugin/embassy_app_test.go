@@ -100,7 +100,7 @@ func TestEmbassyPlugin(t *testing.T) {
 
 	// 2) 后台登记大使（密码 bcrypt 落库）
 	v, err = call("adminAdd", mkCtx(nil, map[string]string{
-		"school": "邻校一中", "account": "amb01", "password": "1234", "nickname": "邻校大使小美"}))
+		"school": "邻校一中", "account": "amb01", "password": "strong-pass-1234", "nickname": "邻校大使小美"}))
 	if err != nil {
 		t.Fatalf("adminAdd 失败: %v", err)
 	}
@@ -144,7 +144,7 @@ func TestEmbassyPlugin(t *testing.T) {
 
 	// 5) 正确密码 → 验证通过，验证记录落库
 	v, err = call("apiVerify", mkCtx(nil, map[string]string{
-		"nickname": "邻校大使小美", "account": "amb01", "password": "1234"}))
+		"nickname": "邻校大使小美", "account": "amb01", "password": "strong-pass-1234"}))
 	if err != nil {
 		t.Fatalf("apiVerify 失败: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestEmbassyPlugin(t *testing.T) {
 
 	// 7) post_created 处理（同步调用 handler）→ 认证落库
 	if _, err := call("onPostCreated", map[string]any{
-		"post_id": 101, "nickname": "邻校大使小美", "content": "你好"}); err != nil {
+		"post_id": 101, "nickname": "邻校大使小美", "content": "你好", "fingerprint": "fp-test"}); err != nil {
 		t.Fatalf("onPostCreated 失败: %v", err)
 	}
 	if models.QueryInt("SELECT COUNT(1) FROM pl_embassy_cert WHERE post_id=101") != 1 {

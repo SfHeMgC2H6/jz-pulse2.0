@@ -8,10 +8,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"clearlove/internal/util"
 )
+
+// lifecycleMu 串行化插件的加载/卸载/重载。注册表与任务表各自有锁，
+// 但“卸载旧实例 -> setup -> 注册 -> 启动任务”整体不是原子的；并发管理
+// 操作会泄漏 goroutine/VM 或让定时任务指向已卸载实例。
+var lifecycleMu sync.Mutex
 
 // Boot 启动时加载全部已启用的应用型插件（A 型插件无需加载，按请求即时解析）
 func Boot() {
@@ -31,6 +37,12 @@ func Boot() {
 
 // LoadApp 加载并启动一个应用型插件（幂等：重复调用会先卸载）
 func LoadApp(dir string) error {
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+	return loadAppLocked(dir)
+}
+
+func loadAppLocked(dir string) error {
 	dir = strings.TrimSpace(dir)
 	dirName, ok := util.SafePathSegment(dir)
 	if !ok {
@@ -63,7 +75,7 @@ func LoadApp(dir string) error {
 	}
 
 	// 幂等：先卸载旧实例
-	UnloadApp(dir)
+	unloadAppLocked(dir)
 
 	rt, err := newJSRuntime(full, &p)
 	if err != nil {
@@ -113,6 +125,12 @@ func LoadApp(dir string) error {
 
 // UnloadApp 停止并移除一个应用型插件
 func UnloadApp(dir string) {
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+	unloadAppLocked(dir)
+}
+
+func unloadAppLocked(dir string) {
 	dirName, ok := util.SafePathSegment(strings.TrimSpace(dir))
 	if !ok {
 		return
@@ -122,17 +140,20 @@ func UnloadApp(dir string) {
 		ctx, cancel := context.WithTimeout(context.Background(), a.Plugin.Timeout())
 		callOptional(a.Worker, ctx, a.Worker.rt, "onDisable")
 		cancel()
-		stopJobs(dir)
 		a.Worker.Close()
 		logPlugin(a.Plugin.SlugOf(), "disable", "插件已卸载", 0)
 	}
+	// 无论实例是否存在都清理任务表，避免 Load 中途失败/并发卸载后遗留 ticker。
+	stopJobs(dir)
 	UnregisterApp(dir)
 }
 
 // ReloadApp 重载（用于开发调试：修改脚本后重新 setup）
 func ReloadApp(dir string) error {
-	UnloadApp(dir)
-	return LoadApp(dir)
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+	unloadAppLocked(dir)
+	return loadAppLocked(dir)
 }
 
 // loadEntryWith 在 worker 中执行入口脚本

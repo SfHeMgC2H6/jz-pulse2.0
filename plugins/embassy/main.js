@@ -118,10 +118,17 @@ function apiVerify(ctx) {
   }
   var amb = byNickname(nick);
   if (!amb) return { status: 404, json: { ok: false, msg: "该昵称未登记大使身份" } };
+  // 防止在线爆破：同一 IP 10 分钟内最多 8 次失败尝试。
+  var tryKey = "try:" + ctx.req.ip;
+  if (Number(clv.cache.get(tryKey) || 0) >= 8) {
+    return { status: 429, json: { ok: false, msg: "尝试次数过多，请稍后再试" } };
+  }
   if (account !== amb.account || !clv.crypto.verify(amb.password, password)) {
+    clv.cache.set(tryKey, Number(clv.cache.get(tryKey) || 0) + 1, 600);
     clv.log.info("大使验证失败：nickname=" + nick + " account=" + account + " ip=" + ctx.req.ip);
     return { status: 403, json: { ok: false, msg: "账号或密码错误，验证失败" } };
   }
+  clv.cache.del(tryKey);
   var fp = ctx.req.fingerprint;
   // 同一指纹重复验证时清理旧记录，避免堆积
   clv.db.exec("DELETE FROM " + T_VERIFY + " WHERE ambassador_id=? AND fingerprint=?", amb.id, fp);
@@ -141,10 +148,9 @@ function onPostCreated(payload) {
   if (!nick || !postID) return;
   var amb = byNickname(nick);
   if (!amb) return;
-  // 验证与发帖之间没有指纹可比（事件不含指纹），以时间窗口为准
-  var v = clv.db.get("SELECT id FROM " + T_VERIFY + " WHERE ambassador_id=? AND created_at>=?",
-    amb.id, new Date(Date.now() - validMS()).toISOString());
-  if (!v) return;
+  // 必须由完成验证的同一浏览器发帖：只靠时间窗口会让其他人在有效期内冒领徽章。
+  var fp = String(payload.fingerprint || "");
+  if (!hasValidVerify(amb.id, fp)) return;
   if (clv.db.get("SELECT id FROM " + T_CERT + " WHERE post_id=?", postID)) return;
   clv.db.exec("INSERT INTO " + T_CERT + "(post_id,ambassador_id,school,nickname,created_at) VALUES(?,?,?,?,?)",
     postID, amb.id, amb.school, amb.nickname, nowISO());
@@ -186,7 +192,7 @@ function adminAdd(ctx) {
   if (!school || !account || !password || !nickname) {
     return { status: 400, body: "学校、账号、密码、昵称均不能为空" };
   }
-  if (password.length < 4) return { status: 400, body: "密码至少 4 位" };
+  if (password.length < 8) return { status: 400, body: "密码至少 8 位" };
   if (byNickname(nickname)) return { status: 400, body: "昵称「" + nickname + "」已被登记" };
   var dup = clv.db.get("SELECT id FROM " + T_AMB + " WHERE account=?", account);
   if (dup) return { status: 400, body: "账号「" + account + "」已存在" };

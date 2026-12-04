@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -66,7 +67,15 @@ func fetchStoreList(q, kind string) ([]StorePlugin, string) {
 	if kind != "" {
 		u += "&kind=" + url.QueryEscape(kind)
 	}
-	client := &http.Client{Timeout: 12 * time.Second}
+	client := &http.Client{
+		Timeout: 12 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			return util.SecureRemoteURL(req.URL.String())
+		},
+	}
 	resp, err := client.Get(u)
 	if err != nil {
 		return nil, "无法连接云端插件社区（" + cloudBase() + "），请检查网络或云端地址配置"
@@ -121,7 +130,8 @@ func AdminStore(w http.ResponseWriter, r *http.Request) {
 
 // AdminStoreInstall 从云端下载并安装插件（校验 SHA256 后落盘）
 func AdminStoreInstall(w http.ResponseWriter, r *http.Request) {
-	if a := requireAdmin(w, r, models.PermPlugin); a == nil {
+	// 商店包可能是应用型插件（进程内代码执行），安装入口按超级管理员管理。
+	if a := requireSuper(w, r, models.PermPlugin); a == nil {
 		return
 	}
 	slug := strings.TrimSpace(r.FormValue("slug"))
@@ -150,7 +160,15 @@ func AdminStoreInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dl := base + "/api/v1/store/download/" + url.PathEscape(slug) + "/" + url.PathEscape(version)
-	client := &http.Client{Timeout: 5 * time.Minute}
+	client := &http.Client{
+		Timeout: 5 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			return util.SecureRemoteURL(req.URL.String())
+		},
+	}
 	resp, err := client.Get(dl)
 	if err != nil {
 		back("下载失败：无法连接云端")
@@ -187,7 +205,12 @@ func reportInstall(slug, version string) {
 		"version": version,
 		"site":    models.GetSetting("site_name"),
 	})
-	client := &http.Client{Timeout: 8 * time.Second}
+	client := &http.Client{
+		Timeout: 8 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return util.SecureRemoteURL(req.URL.String())
+		},
+	}
 	req, err := http.NewRequest(http.MethodPost, cloudBase()+"/api/v1/store/report", bytes.NewReader(body))
 	if err != nil {
 		return

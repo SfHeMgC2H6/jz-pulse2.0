@@ -110,8 +110,15 @@ public class MainActivity extends Activity {
 
     private void handleIntent(Intent intent) {
         String url = intent == null ? null : intent.getStringExtra("open_url");
-        if (url == null || url.isEmpty()) url = SiteConfig.BASE_URL + "/";
-        webView.loadUrl(url);
+        // MainActivity 是 exported + singleTask，任意应用都能带 extra 启动它。
+        // loadUrl 支持 javascript: 与伪造域名，必须只放行本站 https 地址。
+        Uri uri = (url == null || url.isEmpty()) ? null : Uri.parse(url);
+        boolean safe = uri != null
+                && "https".equalsIgnoreCase(uri.getScheme())
+                && SiteConfig.isSiteHost(uri.getHost())
+                && uri.getUserInfo() == null
+                && (uri.getPort() == -1 || uri.getPort() == 443);
+        webView.loadUrl(safe ? uri.toString() : SiteConfig.BASE_URL + "/");
     }
 
     @Override
@@ -246,6 +253,8 @@ public class MainActivity extends Activity {
 
             // 一次性验证码和原生通知接口不进入 WebView 缓存。
             if (api && (path.startsWith("/api/captcha") || path.startsWith("/api/v1/events"))) return null;
+            // 后台页面可能包含管理数据与备份下载，永远不进入离线缓存。
+            if (path.startsWith("/admin")) return null;
 
             String key = SiteClient.cacheKey(this, uri.toString());
             if (!NetworkState.isOnline(this)) {
@@ -261,7 +270,10 @@ public class MainActivity extends Activity {
                 if (cached != null) return response(cached.body, cached.contentType, 200);
                 return offlineResponse(api);
             }
-            if (fetched.code == 200 && fetched.body.length > 0) {
+            // 只缓存普通用户内容；只有 clv_admin 会话时（后台）不写缓存，
+            // 避免管理页面被存进 anon 键后离线泄露给其他使用者。
+            boolean adminOnly = SiteClient.hasAdminSession(this) && !SiteClient.hasLogin(this);
+            if (fetched.code == 200 && fetched.body.length > 0 && !adminOnly) {
                 cache.put(key, fetched.contentType, fetched.body);
             }
             return response(fetched.body, fetched.contentType, fetched.code);

@@ -250,6 +250,8 @@ func ProfilePasswordSave(w http.ResponseWriter, r *http.Request) {
 		back("保存失败，请稍后再试")
 		return
 	}
+	// 改密后作废所有未使用的重置令牌，避免旧邮件里的链接仍然有效。
+	_, _ = database.DB.Exec("DELETE FROM password_resets WHERE user_id=?", u.ID)
 	ver, err := models.BumpUserSessionVersion(u.ID)
 	if err != nil {
 		clearSessionCookie(w, r, "clv_user")

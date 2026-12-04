@@ -68,6 +68,11 @@ func EnabledTemplateDirs() []string {
 		if !enabled[p.Name] {
 			continue
 		}
+		// 模板覆盖能读取所有页面数据（包含后台/个人页），必须声明专用权限。
+		// 未声明 ui.admin 的插件即使带 templates/ 目录也不会生效。
+		if !p.HasPermission("ui.admin") {
+			continue
+		}
 		if _, ok := util.SafePathSegment(p.Dir); !ok {
 			continue
 		}

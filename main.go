@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -59,6 +60,13 @@ func main() {
 	}
 
 	config.Load()
+	// 未安装实例默认拒绝任意网络访客接管：没有显式提供安装令牌时，
+	// 自动生成一次性令牌并打印到服务日志，安装表单必须携带它。
+	if !config.Cfg.Installed && config.Cfg.InstallToken == "" {
+		config.Cfg.InstallToken = util.RandomHex(32)
+		log.Printf("首次安装需要令牌（请勿公开）：%s", config.Cfg.InstallToken)
+		log.Printf("访问 /install 时填写该令牌；也可通过环境变量 CLEARLOVE_INSTALL_TOKEN 预先指定")
+	}
 	if config.Cfg.SharedRateLimit {
 		util.SetSharedRateLimiter(sharedlimit.Allow)
 	}
@@ -146,10 +154,39 @@ func uploadsHandler() http.Handler {
 	})
 }
 
+// uploadTypes 上传目录允许直接提供的文件类型（显式 Content-Type，禁止嗅探）。
+var uploadTypes = map[string]string{
+	".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+	".png": "image/png", ".gif": "image/gif",
+	".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".m4v": "video/x-m4v",
+	".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac",
+	".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg",
+	".wav": "audio/wav", ".flac": "audio/flac",
+}
+
 // safeUploads 包装上传目录文件服务：禁止目录列表与隐藏文件，
-// 避免 /uploads/ 暴露全部上传文件名。
+// 只提供已知媒体扩展名并强制显式 Content-Type + CSP sandbox。
+// 这样即使历史遗留/绕过校验的文件里是 HTML，也不会以 text/html 执行。
 func safeUploads(root string) http.Handler {
 	fsrv := http.FileServer(http.Dir(root))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := pathBase(r.URL.Path)
+		ext := strings.ToLower(path.Ext(base))
+		ctype, ok := uploadTypes[ext]
+		if !ok || strings.HasSuffix(r.URL.Path, "/") || strings.HasPrefix(base, ".") ||
+			strings.HasSuffix(base, ".") || strings.HasSuffix(base, " ") ||
+			strings.Contains(r.URL.Path, "\\") || strings.Contains(r.URL.Path, "\x00") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", ctype)
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		fsrv.ServeHTTP(w, r)
+	})
+}
+
+// safeStatic 禁止目录列表与隐藏文件；静态资源本身由 embed 提供。
+func safeStatic(fsrv http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/") || strings.HasPrefix(pathBase(r.URL.Path), ".") {
 			http.NotFound(w, r)
@@ -255,7 +292,7 @@ func buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// 静态资源与上传文件
-	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(handlers.StaticFS))))
+	mux.Handle("GET /static/", safeStatic(http.StripPrefix("/static/", http.FileServer(http.FS(handlers.StaticFS)))))
 	mux.HandleFunc("GET /favicon.svg", handlers.Favicon)
 	mux.HandleFunc("GET /favicon.ico", handlers.FaviconICO)
 	mux.HandleFunc("GET /theme.css", handlers.ThemeCSS)

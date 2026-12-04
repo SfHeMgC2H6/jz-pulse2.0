@@ -56,15 +56,7 @@ func APIListPosts(w http.ResponseWriter, r *http.Request) {
 		posts = fetchCards(before, limit, r.URL.Query().Get("topic"))
 	}
 	// filter.post.visible 同样作用于列表，避免插件隐藏的内容仍出现在瀑布流。
-	if plugin.HasApps() && len(posts) > 0 {
-		visible := posts[:0]
-		for _, p := range posts {
-			if plugin.ApplyFilterBool("filter.post.visible", true, map[string]any{"post_id": p.ID}) {
-				visible = append(visible, p)
-			}
-		}
-		posts = visible
-	}
+	posts = filterVisibleCards(posts)
 	okJSON(w, map[string]any{"posts": posts})
 }
 
@@ -103,7 +95,9 @@ func APILike(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		fp = "u" + int64ToStr(u.ID)
 	}
-	if fp == "" {
+	// 匿名指纹不得占用登录用户的 "u<ID>" 命名空间，否则客户端可伪造
+	// X-Fingerprint: u123 冒充任意账号的点赞身份。
+	if fp == "" || (u == nil && fingerprintUserID(fp) > 0) {
 		fail(w, 400, "无法识别点赞身份，请刷新页面后重试")
 		return
 	}
@@ -254,7 +248,7 @@ func APICreatePost(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, "请先登录或携带 API Key")
 		return
 	}
-	if middleware.IsFingerprintBanned(r.Header.Get("X-Fingerprint")) {
+	if middleware.IsFingerprintBanned(util.FingerprintOf(r)) {
 		fail(w, 403, "您的浏览器指纹已被封禁")
 		return
 	}
@@ -331,7 +325,15 @@ func APICreatePost(w http.ResponseWriter, r *http.Request) {
 	if t := util.StripHTML(body.Topic); t != "" {
 		topicID = ensureTopic(t)
 	}
-	res, err := database.DB.Exec(
+	// 发帖 + 媒体占用放在同一事务：UPDATE 带 post_id=0 条件，确保同一份
+	// 预上传媒体只能被一个帖子认领（并发请求只有一个能成功）。
+	tx, err := database.DB.Begin()
+	if err != nil {
+		fail(w, 500, "发布失败")
+		return
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(
 		"INSERT INTO posts(user_id,nickname,content,topic_id,ip,fingerprint,status,is_admin,badges,created_at) VALUES(?,?,?,?,?,?,1,?,?,?)",
 		userIDOf(u), nickname, content, topicID, util.ClientIP(r), util.FingerprintOf(r),
 		isAdmin, models.BadgesJSON(badgeList), models.Now())
@@ -340,21 +342,42 @@ func APICreatePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pid, _ := res.LastInsertId()
-	models.AwardDailyPost(userIDOf(u))
-	addPostEvent(pid, userIDOf(u), nickname, content)
+	claim := func(path, typ string) bool {
+		r, err := tx.Exec(
+			"UPDATE media_uploads SET post_id=? WHERE path=? AND user_id=? AND IFNULL(post_id,0)=0",
+			pid, path, userIDOf(u))
+		if err != nil {
+			return false
+		}
+		if n, _ := r.RowsAffected(); n == 0 {
+			return false
+		}
+		_, err = tx.Exec("INSERT INTO medias(post_id,type,path,created_at) VALUES(?,?,?,?)",
+			pid, typ, path, models.Now())
+		return err == nil
+	}
 	for _, p := range body.Images {
-		if util.IsMediaPath(p) {
-			_, _ = database.DB.Exec("INSERT INTO medias(post_id,type,path,created_at) VALUES(?,?,?,?)", pid, "image", p, models.Now())
-			_, _ = database.DB.Exec("UPDATE media_uploads SET post_id=? WHERE path=? AND user_id=?", pid, p, userIDOf(u))
+		if util.IsMediaPath(p) && !claim(p, "image") {
+			fail(w, 400, "媒体已失效或已绑定其它帖子，请重新上传")
+			return
 		}
 	}
 	for _, p := range body.Videos {
-		if util.IsMediaPath(p) {
-			_, _ = database.DB.Exec("INSERT INTO medias(post_id,type,path,created_at) VALUES(?,?,?,?)", pid, "video", p, models.Now())
-			_, _ = database.DB.Exec("UPDATE media_uploads SET post_id=? WHERE path=? AND user_id=?", pid, p, userIDOf(u))
+		if util.IsMediaPath(p) && !claim(p, "video") {
+			fail(w, 400, "媒体已失效或已绑定其它帖子，请重新上传")
+			return
 		}
 	}
-	plugin.Emit("post_created", map[string]any{"post_id": pid, "nickname": nickname, "content": content})
+	if err := tx.Commit(); err != nil {
+		fail(w, 500, "发布失败")
+		return
+	}
+	models.AwardDailyPost(userIDOf(u))
+	addPostEvent(pid, userIDOf(u), nickname, content)
+	plugin.Emit("post_created", map[string]any{
+		"post_id": pid, "nickname": nickname, "content": content,
+		"fingerprint": util.FingerprintOf(r), "ip": util.ClientIP(r),
+	})
 	postnotify.NewPost(pid, userIDOf(u), nickname, content)
 	okJSON(w, map[string]any{"id": pid})
 }
@@ -386,7 +409,7 @@ func APIUpload(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(fh.Header.Get("Content-Type"), "video/"):
 		path, err = util.SaveVideo(fh)
 		if err == nil {
-			path, _ = maybeTranscodeVideo(path)
+			path = maybeTranscodeVideo(path)
 		}
 	default:
 		path, err = util.SaveImage(fh)
@@ -396,10 +419,7 @@ func APIUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 记录上传归属：发帖时只能挂载自己上传的媒体，避免知道他人文件名后删他人文件。
-	owner := int64(0)
-	if u := CurrentUser(r); u != nil {
-		owner = u.ID
-	}
+	owner := userIDOf(CurrentUser(r))
 	mediaSQL := "INSERT INTO media_uploads(user_id,path,post_id,created_at) VALUES(?,?,0,?) ON CONFLICT(path) DO NOTHING"
 	if database.Driver == "mysql" {
 		mediaSQL = "INSERT IGNORE INTO media_uploads(user_id,path,post_id,created_at) VALUES(?,?,0,?)"

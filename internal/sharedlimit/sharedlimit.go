@@ -4,7 +4,6 @@ package sharedlimit
 
 import (
 	"math/rand"
-	"strings"
 	"time"
 
 	"clearlove/internal/database"
@@ -51,12 +50,4 @@ func Allow(key string, limit int, window time.Duration) bool {
 			now.Add(-time.Hour).Format(time.RFC3339))
 	}
 	return count <= limit
-}
-
-// NormalizeKey 统一大小写，避免同一邮箱/用户名因大小写产生多份计数。
-func NormalizeKey(parts ...string) string {
-	for i := range parts {
-		parts[i] = strings.ToLower(strings.TrimSpace(parts[i]))
-	}
-	return strings.Join(parts, ":")
 }

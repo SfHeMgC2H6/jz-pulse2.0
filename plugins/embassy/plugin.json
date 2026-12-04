@@ -11,7 +11,7 @@
     "entry": "main.js",
     "timeout_ms": 3000
   },
-  "permissions": ["db"],
+  "permissions": ["db", "cache"],
   "config": [
     {
       "key": "valid_minutes",
